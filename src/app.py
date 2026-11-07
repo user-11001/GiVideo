@@ -93,10 +93,48 @@ def find_ffmpeg():
     return "ffmpeg"
 
 
-# Расширенный CA-бандл — устанавливаем сразу при импорте модуля.
+def _install_yandex_cookies():
+    """Учит yt-dlp читать cookies Яндекс Браузера.
+
+    Яндекс Браузер основан на Chromium и хранит cookies так же (Local State
+    с DPAPI-ключом + AES-GCM), но yt-dlp о нём не знает. Добавляем его
+    в список поддерживаемых и подставляем правильный путь к профилю.
+    В свежих версиях yt-dlp поддержка может появиться сама — тогда хук не нужен."""
+    try:
+        from yt_dlp import cookies as _c
+    except Exception:
+        return
+    if "yandex" in _c.SUPPORTED_BROWSERS:
+        return
+    orig = _c._get_chromium_based_browser_settings
+
+    def _settings(browser_name):
+        if browser_name != "yandex":
+            return orig(browser_name)
+        if sys.platform in ("cygwin", "win32"):
+            base = os.path.expandvars(r"%LOCALAPPDATA%\Yandex\YandexBrowser\User Data")
+        elif sys.platform == "darwin":
+            base = os.path.expanduser("~/Library/Application Support/Yandex/YandexBrowser")
+        else:
+            base = os.path.join(_config_home_compat(), "yandex-browser")
+        return {"browser_dir": base, "keyring_name": "Chromium", "supports_profiles": True}
+
+    def _config_home_compat():
+        return os.path.join(os.path.expanduser("~"), ".config")
+
+    _c._get_chromium_based_browser_settings = _settings
+    _c.CHROMIUM_BASED_BROWSERS.add("yandex")
+    _c.SUPPORTED_BROWSERS.add("yandex")
+
+
+# Расширенный CA-бандл и поддержка Яндекс Браузера — при импорте модуля.
 if yt_dlp is not None:
     try:
         _install_ca_bundle()
+    except Exception:
+        pass
+    try:
+        _install_yandex_cookies()
     except Exception:
         pass
 
@@ -371,6 +409,7 @@ def detect_browsers():
         ("edge", os.path.join(la, "Microsoft", "Edge", "User Data")),
         ("chrome", os.path.join(la, "Google", "Chrome", "User Data")),
         ("firefox", os.path.join(ra, "Mozilla", "Firefox")),
+        ("yandex", os.path.join(la, "Yandex", "YandexBrowser", "User Data")),
         ("brave", os.path.join(la, "BraveSoftware", "Brave-Browser", "User Data")),
         ("vivaldi", os.path.join(la, "Vivaldi", "User Data")),
         ("opera", os.path.join(ra, "Opera Software")),
@@ -586,7 +625,8 @@ def run_gui(test_hook=None):
             self.cookies_cb = ttk.Combobox(frm, textvariable=self.cookies_var, state="readonly", width=30)
             self.cookies_cb.grid(row=8, column=0, columnspan=3, sticky="ew", padx=12)
             browser_labels = {"edge": "Edge", "chrome": "Chrome", "firefox": "Firefox",
-                              "brave": "Brave", "vivaldi": "Vivaldi", "opera": "Opera"}
+                              "yandex": "Яндекс Браузер", "brave": "Brave",
+                              "vivaldi": "Vivaldi", "opera": "Opera"}
             self.browser_map = {browser_labels[b]: b for b in detect_browsers() if b in browser_labels}
             self.cookies_cb.config(values=["не использовать"] + list(self.browser_map.keys()))
 
