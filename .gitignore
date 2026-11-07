@@ -1,0 +1,14 @@
+# Результаты сборки (готовый exe публикуется в GitHub Releases, а не в репозитории)
+build/
+dist/
+
+# ffmpeg.exe — 170 МБ, превышает лимит GitHub (100 МБ); скачивается отдельно
+tools/ffmpeg.exe
+
+# Python
+__pycache__/
+*.pyc
+
+# Артефакты тестов/сборки
+selftest_result.txt
+*.log

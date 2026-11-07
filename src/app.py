@@ -1,0 +1,997 @@
+# -*- coding: utf-8 -*-
+"""Загрузчик видео с YouTube.
+
+GUI на tkinter, движок загрузки — yt-dlp, склейка видео/звука — ffmpeg
+(без перекодирования, качество остаётся исходным).
+"""
+
+import os
+import re
+import subprocess
+import sys
+import threading
+
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
+
+APP_TITLE = "GiVideo — загрузчик видео из YouTube, VK, Rutube, Vimeo, OK, TikTok"
+
+
+def _build_ca_bundle():
+    """certifi + наши дополнительные промежуточные сертификаты.
+
+    Некоторые CDN (например, VK/okcdn.ru) не отдают промежуточные сертификаты
+    в TLS-рукопожатии — Python не умеет догружать их, как это делают браузеры,
+    поэтому добавляем их в бандл вручную (assets/ca_extras.pem).
+    """
+    try:
+        import certifi
+        base = certifi.where()
+    except Exception:
+        return None
+    data = None
+    try:
+        data = open(base, "rb").read()
+    except OSError:
+        return None
+    extras = os.path.join(_bundled_dir(), "assets", "ca_extras.pem")
+    if os.path.isfile(extras):
+        try:
+            if not data.endswith(b"\n"):
+                data += b"\n"
+            data += open(extras, "rb").read()
+        except OSError:
+            pass
+    out = os.path.join(os.environ.get("TEMP", _app_dir()), "YouTubeDownloader_ca.pem")
+    try:
+        with open(out, "wb") as f:
+            f.write(data)
+        return out
+    except OSError:
+        return base
+
+
+def _install_ca_bundle():
+    """Подставляет расширенный CA-бандл в yt-dlp вместо чистого certifi."""
+    path = _build_ca_bundle()
+    if not path:
+        return
+    shim = type("_CaBundle", (), {"where": staticmethod(lambda: path)})()
+    for mod_name in ("yt_dlp.networking._helper", "yt_dlp.utils._legacy"):
+        try:
+            module = __import__(mod_name, fromlist=["certifi"])
+            if hasattr(module, "certifi"):
+                module.certifi = shim
+        except Exception:
+            pass
+
+# ---------------------------------------------------------------- утилиты
+
+
+def _app_dir():
+    """Папка рядом с exe (или с .py при запуске из исходников)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _bundled_dir():
+    """Папка с ресурсами, распакованными PyInstaller (sys._MEIPASS)."""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def find_ffmpeg():
+    """Путь к ffmpeg.exe: рядом с программой, затем встроенный, затем PATH."""
+    for d in (_app_dir(), _bundled_dir()):
+        p = os.path.join(d, "ffmpeg.exe")
+        if os.path.isfile(p):
+            return p
+    return "ffmpeg"
+
+
+# Расширенный CA-бандл — устанавливаем сразу при импорте модуля.
+if yt_dlp is not None:
+    try:
+        _install_ca_bundle()
+    except Exception:
+        pass
+
+
+def _fmt_size(n):
+    if not n:
+        return "?"
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024 or unit == "ГБ":
+            return f"{n:.1f} {unit}" if unit != "Б" else f"{int(n)} {unit}"
+        n /= 1024.0
+
+
+def _fmt_speed(n):
+    return f"{_fmt_size(n)}/с" if n else ""
+
+
+def _fmt_eta(s):
+    if s is None:
+        return ""
+    s = int(s)
+    if s >= 3600:
+        return f"{s // 3600} ч {(s % 3600) // 60:02d} мин"
+    if s >= 60:
+        return f"{s // 60} мин {s % 60:02d} с"
+    return f"{s} с"
+
+
+def _fmt_duration(sec):
+    if not sec:
+        return ""
+    sec = int(sec)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+# ------------------------------------------------------------ форматы видео
+
+CODEC_LABELS = [
+    ("av01", "AV1"),
+    ("avc", "H.264"),
+    ("hvc", "H.265"),
+    ("hev", "H.265"),
+    ("vp9", "VP9"),
+    ("vp09", "VP9"),
+    ("vp8", "VP8"),
+]
+
+
+def _codec_family(vcodec):
+    vc = vcodec or ""
+    for prefix, label in CODEC_LABELS:
+        if vc.startswith(prefix):
+            return label
+    return vc.split(".")[0] if vc else "видео"
+
+
+def _family_for(f):
+    """Семейство кодека для подписи. У части форматов (прогрессивные mp4
+    Vimeo) кодек не объявлен, но это H.264 — подтверждается соседними
+    HLS-потоками той же высоты."""
+    vc = f.get("vcodec")
+    if vc:
+        return _codec_family(vc)
+    if (f.get("ext") or "").lower() == "mp4":
+        return "H.264"
+    return "видео"
+
+
+def _parse_height(f):
+    h = f.get("height")
+    if h:
+        return int(h)
+    m = re.search(r"x(\d+)\s*$", f.get("resolution") or "")
+    return int(m.group(1)) if m else None
+
+
+def _video_formats(info):
+    """Видеокандидаты; высота может быть None (форматы без метаданих, OK.ru)."""
+    out = []
+    for f in info.get("formats") or []:
+        if f.get("vcodec") == "none":
+            continue
+        if f.get("vcodec") is None and f.get("acodec") not in (None, "none"):
+            continue  # чистый звук без объявления кодека видео
+        if f.get("ext") == "mhtml" or "mhtml" in (f.get("protocol") or ""):
+            continue
+        out.append((_parse_height(f), f))
+    return out
+
+
+def _best_audio(info):
+    """Формат звука, который yt-dlp выберет как bestaudio (примерно: по bitrate)."""
+    auds = [f for f in info.get("formats") or []
+            if f.get("acodec") not in (None, "none") and f.get("ext") in ("m4a", "mp4", "webm", "opus", "mp3")]
+    if not auds:
+        return None
+    auds.sort(key=lambda f: (f.get("tbr") or 0))
+    return auds[-1]
+
+
+def _norm_ext(e):
+    # mp4/m4a/mp3 — одно семейство контейнеров (mp4-ветка yt-dlp)
+    return {"m4a": "mp4", "mp3": "mp4"}.get(e, e)
+
+
+def _predict_container(video_ext, audio_ext):
+    """Приближение правила yt-dlp get_compatible_ext: mp4/webm при совпадении
+    семей контейнеров, иначе mkv."""
+    if not audio_ext:
+        return video_ext
+    if _norm_ext(video_ext) == _norm_ext(audio_ext):
+        return _norm_ext(video_ext)
+    return "mkv"
+
+
+def build_quality_options(info):
+    """Список вариантов качества: «Лучшее доступное» + варианты по разрешениям.
+
+    Для каждого разрешения берём лучшую видеодорожку каждого кодека.
+    Для H.264 предпочитаем звук m4a, чтобы итоговый файл был .mp4.
+    Форматы без высоты (например, OK.ru: html5-video-med/high) идут
+    отдельной группой с подписями «высокое/среднее качество».
+    Видеопоток никогда не перекодируется — качество исходное.
+    """
+    best_fmt = ("bestvideo[format_id*=high]+bestaudio[format_id*=high]/"
+                "bestvideo+bestaudio/best")
+    options = [{
+        "label": "Лучшее доступное (как в источнике)",
+        "fmt": best_fmt,
+        "height": None,
+    }]
+
+    best_audio = _best_audio(info)
+    audio_ext_default = (best_audio or {}).get("ext")
+
+    by_height = {}
+    heightless = []
+    for h, f in _video_formats(info):
+        if h:
+            by_height.setdefault(h, []).append(f)
+        else:
+            heightless.append(f)
+
+    def rank(f):
+        # 1) без водяного знака (TikTok помечает такие форматы);
+        # 2) прямые (https) потоки надёжнее HLS: у Vimeo HLS часто под DRM.
+        #    Бонус должен перевешивать и fps (у прогрессивных форматов Vimeo
+        #    fps не указан), и tbr.
+        https_bonus = 100000 if f.get("protocol") == "https" else 0
+        watermarked = "watermarked" in (
+            (f.get("format_note") or "") + str(f.get("has_watermark") or "")).lower()
+        return (1 if watermarked else 0, https_bonus,
+                f.get("fps") or 0, f.get("tbr") or 0)
+
+    # --- форматы без высоты (OK.ru и похожие): «высокое/среднее качество»
+    def quality_word(f):
+        """(ключ_приоритета, слово) по имени формата: fullhd/high/med/low…"""
+        fid = (f.get("format_id") or "").lower()
+        m = re.search(r"(fullhd|1080|max|high|hd|med|low)", fid)
+        if not m:
+            return 0, "Исходное"
+        key = m.group(1)
+        word = {"fullhd": "FullHD", "1080": "FullHD", "max": "Максимальное",
+                "high": "Высокое", "hd": "HD", "med": "Среднее",
+                "low": "Низкое"}.get(key, "Исходное")
+        return {"fullhd": 6, "1080": 6, "max": 5, "high": 4, "hd": 3,
+                "med": 2, "low": 1}.get(key, 0), word
+
+    if heightless:
+        for f in sorted(heightless, key=lambda f: (quality_word(f)[0], rank(f)),
+                        reverse=True):
+            fam = _family_for(f)
+            fid = f["format_id"]
+            # vcodec/acodec не объявлены вовсе (прогрессивные mp4 Vimeo) —
+            # звук уже внутри, качаем как есть; acodec='none' — видео без
+            # звука, добавляем лучший аудиопоток (предпочитая «high»)
+            combined = f.get("acodec") not in (None, "none") or (
+                f.get("vcodec") is None and f.get("acodec") is None)
+            if combined:
+                fmt = fid
+                container = _predict_container(f.get("ext"), None)
+            else:
+                fmt = f"{fid}+bestaudio[format_id*=high]/{fid}+bestaudio/{fid}"
+                container = _predict_container(f.get("ext"), audio_ext_default)
+            word = quality_word(f)[1]
+
+            options.append({
+                "label": f"{word} качество · {fam} · .{container}",
+                "fmt": fmt,
+                "height": None,
+            })
+
+    for h in sorted(by_height, reverse=True):
+        fam_best = {}
+        for f in by_height[h]:
+            fam = _family_for(f)
+            if fam not in fam_best or rank(f) > rank(fam_best[fam]):
+                fam_best[fam] = f
+        for f in sorted(fam_best.values(), key=rank, reverse=True):
+            fam = _family_for(f)
+            fid = f["format_id"]
+            fps = f.get("fps")
+            fps_tag = f"{int(fps)}" if fps and fps > 30 else ""
+
+            # формат без объявления кодеков (например, прогрессивные mp4 Vimeo)
+            # уже содержит звук внутри — качаем его как есть
+            combined = f.get("acodec") not in (None, "none") or f.get("vcodec") is None
+            if combined:
+                fmt = fid
+                container = _predict_container(f.get("ext"), None)
+            else:
+                if fam == "H.264":
+                    audio_ext = "m4a" if any(
+                        a.get("ext") in ("m4a", "mp4") for a in (info.get("formats") or [])
+                        if a.get("acodec") not in (None, "none")) else audio_ext_default
+                    fmt = f"{fid}+bestaudio[ext=m4a]/{fid}+bestaudio/{fid}"
+                else:
+                    audio_ext = audio_ext_default
+                    fmt = f"{fid}+bestaudio/{fid}"
+                fmt += f"/bestvideo[height<={h}]+bestaudio/best[height<={h}]"
+                container = _predict_container(f.get("ext"), audio_ext)
+
+            options.append({
+                "label": f"{h}p{fps_tag} · {fam} · .{container}",
+                "fmt": fmt,
+                "height": h,
+            })
+    return options
+
+
+# Клиенты YouTube, которыми yt-dlp пробует обойти проверку «вы не робот»
+# (перебираются по очереди, если стандартный запрос её получил).
+CLIENT_FALLBACK = (("tv",), ("android_vr",), ("web_embedded",))
+
+
+def _is_bot_check(msg):
+    m = msg.lower()
+    return "not a bot" in m or ("sign in" in m and "confirm" in m)
+
+
+def _is_login_required(msg):
+    m = msg.lower()
+    return "logged-in" in m or "login required" in m
+
+
+def _vimeo_player_url(url):
+    """Из ссылки vimeo.com делает плеерный URL (работает без входа в аккаунт)."""
+    if "player.vimeo.com" in url:
+        return None
+    m = re.search(r"vimeo\.com/(?:video/)?(?:[^/?#]+/)*?(\d{4,})", url)
+    if not m:
+        return None
+    return f"https://player.vimeo.com/video/{m.group(1)}"
+
+
+def detect_browsers():
+    """Браузеры, чьи cookies можно использовать (по наличию папок профилей)."""
+    la = os.environ.get("LOCALAPPDATA", "")
+    ra = os.environ.get("APPDATA", "")
+    checks = [
+        ("edge", os.path.join(la, "Microsoft", "Edge", "User Data")),
+        ("chrome", os.path.join(la, "Google", "Chrome", "User Data")),
+        ("firefox", os.path.join(ra, "Mozilla", "Firefox")),
+        ("brave", os.path.join(la, "BraveSoftware", "Brave-Browser", "User Data")),
+        ("vivaldi", os.path.join(la, "Vivaldi", "User Data")),
+        ("opera", os.path.join(ra, "Opera Software")),
+    ]
+    return [name for name, p in checks if p and os.path.isdir(p)]
+
+
+def _attempt_sequence(clients_hint, cookies_browser):
+    if cookies_browser:
+        return [(clients_hint, cookies_browser)]
+    if clients_hint:
+        return [(clients_hint, None)]
+    return [(None, None)] + [(c, None) for c in CLIENT_FALLBACK]
+
+
+def run_ydl(url, base_opts, download, clients_hint=None, cookies_browser=None, warn=None):
+    """Извлечение/скачивание с перебором клиентов YouTube при проверке «робот»
+    и с повтором через плеерный URL для Vimeo (анонимный API Vimeo закрыт).
+
+    Возвращает (info, использованные_клиенты)."""
+    first_err = None
+    bot_err = None
+    for clients, cookies in _attempt_sequence(clients_hint, cookies_browser):
+        opts = dict(base_opts)
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": list(clients)}}
+        if cookies:
+            opts["cookiesfrombrowser"] = (cookies,)
+        urls_to_try = [url]
+        insecure_warned = False
+        while urls_to_try:
+            current_url = urls_to_try.pop(0)
+            while True:
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(current_url, download=download)
+                    return info, clients
+                except yt_dlp.utils.DownloadError as e:
+                    msg = str(e)
+                    # Страховка: если сайт отдаёт неполную TLS-цепочку (расширенный
+                    # бандл обычно решает это заранее), повторяем без проверки SSL.
+                    if (not insecure_warned and "certificate verify failed" in msg.lower()
+                            and not opts.get("nocheckcertificate")):
+                        insecure_warned = True
+                        opts["nocheckcertificate"] = True
+                        if warn:
+                            warn("Сервер отдал неполный сертификат — повторяю с отключённой "
+                                 "проверкой SSL (проблема на стороне сайта).")
+                        continue
+                    if first_err is None:
+                        first_err = e
+                    if "unsupported url" in msg.lower():
+                        raise
+                    # Vimeo: API требует вход — пробуем плеерный URL без логина
+                    if _is_login_required(msg) and current_url == url:
+                        player_url = _vimeo_player_url(url)
+                        if player_url:
+                            urls_to_try.append(player_url)
+                            if warn:
+                                warn("Vimeo закрыл анонимный доступ к API — пробую через плеер Vimeo…")
+                    if _is_bot_check(msg):
+                        bot_err = e
+                        break  # пробуем следующий клиент
+                    if clients is None and not cookies and not urls_to_try:
+                        raise first_err
+                    break  # следующая попытка (следующий клиент/куки/URL)
+    raise bot_err or first_err
+
+
+def fetch_info(url, cookies_browser=None, warn=None):
+    info, clients = run_ydl(
+        url,
+        {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "socket_timeout": 30,
+            "skip_download": True,
+        },
+        download=False,
+        cookies_browser=cookies_browser,
+        warn=warn,
+    )
+    was_playlist = False
+    if info.get("_type") == "playlist" or "entries" in info:
+        was_playlist = True
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            raise yt_dlp.utils.YoutubeDLError("Плейлист пуст или недоступен")
+        info = entries[0]
+    return info, was_playlist, clients
+
+
+def error_hint(msg):
+    m = msg.lower()
+    if _is_bot_check(msg):
+        return ("\nYouTube требует проверку «вы не робот». В поле «Cookies браузера» выберите браузер, "
+                "в котором вы залогинены в YouTube, и нажмите «Найти видео» ещё раз.")
+    if "vimeo" in m and _is_login_required(msg):
+        return ("\nVimeo требует вход для этого видео. Часть видео качается без входа "
+                "(программа пробует сама через плеер Vimeo). Если не получилось — выберите "
+                "в поле «Cookies браузера» браузер, где вы залогинены на Vimeo, и повторите.")
+    if "app bound" in m or "failed to decrypt" in m or ("cookie" in m and "decrypt" in m):
+        return "\nНе удалось прочитать cookies браузера. Попробуйте другой браузер (например, Edge или Firefox)."
+    if "sign in" in m or "age" in m or "private" in m:
+        return "\nВозможно, видео требует входа в аккаунт или имеет возрастное ограничение."
+    if "vimeo" in m and ("drm" in m or "not available" in m):
+        return ("\nВсе потоки этого Vimeo-видео закрыты DRM-защитой и без входа не скачиваются. "
+                "Выберите в поле «Cookies браузера» браузер, где вы залогинены на Vimeo, и повторите.")
+    if "ip address is blocked" in m or "blocked from accessing" in m:
+        return ("\nTikTok заблокировал доступ с вашего IP-адреса. Попробуйте позже, "
+                "или выберите в поле «Cookies браузера» браузер с залогиненным TikTok.")
+    if "unexpected response" in m and "tiktok" in m:
+        return ("\nTikTok не отдал содержимое страницы (защита от ботов). Попробуйте ещё раз "
+                "через минуту; при повторении выберите браузер с залогиненным TikTok в поле «Cookies».")
+    if "unavailable" in m or "404" in m:
+        return "\nВидео недоступно: проверьте ссылку."
+    if "ffmpeg" in m:
+        return "\nПроблема с ffmpeg — файл ffmpeg.exe должен лежать рядом с программой."
+    return ""
+
+
+# ------------------------------------------------------------------- GUI
+
+
+def run_gui(test_hook=None):
+    """Запускает окно. test_hook(root, app_instance) — для автотестов:
+    окно создаётся без mainloop и закрывается после проверки."""
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    try:
+        from ctypes import windll
+        windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    class App:
+        def __init__(self, root):
+            self.root = root
+            self.busy = False
+            self.cancel_flag = False
+            self.options = []
+            self.current_clients = None
+            self.last_folder = None
+            self._dl_is_mp3 = False
+
+            root.title(APP_TITLE)
+            root.minsize(620, 500)
+            icon = os.path.join(_bundled_dir(), "assets", "icon.ico")
+            if os.path.isfile(icon):
+                try:
+                    root.iconbitmap(icon)
+                except Exception:
+                    pass
+
+            pad = {"padx": 12, "pady": 4}
+            frm = ttk.Frame(root, padding=12)
+            frm.grid(row=0, column=0, sticky="nsew")
+            root.columnconfigure(0, weight=1)
+            root.rowconfigure(0, weight=1)
+
+            # --- ссылка
+            ttk.Label(frm, text="Ссылка на видео (YouTube / VK / Rutube / Vimeo / OK / TikTok):").grid(
+                row=0, column=0, columnspan=3, sticky="w", **pad)
+            self.url_var = tk.StringVar()
+            self.url_entry = ttk.Entry(frm, textvariable=self.url_var)
+            self.url_entry.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12)
+            self.url_entry.bind("<Return>", lambda e: self.fetch())
+
+            row2 = ttk.Frame(frm)
+            row2.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 8))
+            row2.columnconfigure(0, weight=1)
+            ttk.Button(row2, text="Вставить из буфера", command=self.paste_url).grid(row=0, column=1)
+            self.btn_fetch = ttk.Button(row2, text="Найти видео", command=self.fetch)
+            self.btn_fetch.grid(row=0, column=2, padx=(8, 0))
+
+            # --- качество
+            ttk.Label(frm, text="Качество:").grid(row=3, column=0, sticky="w", **pad)
+            self.quality_var = tk.StringVar()
+            self.quality_cb = ttk.Combobox(frm, textvariable=self.quality_var, state="disabled", width=45)
+            self.quality_cb.grid(row=4, column=0, columnspan=3, sticky="ew", padx=12)
+
+            # --- тип загрузки (видео или MP3)
+            ttk.Label(frm, text="Тип загрузки:").grid(row=5, column=0, sticky="w", **pad)
+            row6 = ttk.Frame(frm)
+            row6.grid(row=6, column=0, columnspan=3, sticky="ew", padx=12)
+            self.mode_var = tk.StringVar(value="Видео (как есть)")
+            self.mode_cb = ttk.Combobox(row6, textvariable=self.mode_var, state="readonly", width=20,
+                                        values=["Видео (как есть)", "Только звук (MP3)"])
+            self.mode_cb.grid(row=0, column=0)
+            self.mode_cb.bind("<<ComboboxSelected>>", lambda e: self.on_mode_change())
+            ttk.Label(row6, text="Битрейт MP3:").grid(row=0, column=1, padx=(16, 4))
+            self.bitrate_var = tk.StringVar(value="320 кбит/с")
+            self.bitrate_cb = ttk.Combobox(row6, textvariable=self.bitrate_var, state="disabled", width=12,
+                                           values=["320 кбит/с", "256 кбит/с", "192 кбит/с",
+                                                   "128 кбит/с", "96 кбит/с", "64 кбит/с"])
+            self.bitrate_cb.grid(row=0, column=2)
+            self.cover_var = tk.BooleanVar(value=True)
+            self.cover_check = ttk.Checkbutton(row6, text="Обложка в MP3",
+                                               variable=self.cover_var, state="disabled")
+            self.cover_check.grid(row=0, column=3, padx=(16, 0))
+
+            # --- cookies браузера (для видео, где YouTube требует проверку)
+            ttk.Label(frm, text="Cookies браузера (если сайт требует вход или проверку «робот»):").grid(
+                row=7, column=0, sticky="w", **pad)
+            self.cookies_var = tk.StringVar(value="не использовать")
+            self.cookies_cb = ttk.Combobox(frm, textvariable=self.cookies_var, state="readonly", width=30)
+            self.cookies_cb.grid(row=8, column=0, columnspan=3, sticky="ew", padx=12)
+            browser_labels = {"edge": "Edge", "chrome": "Chrome", "firefox": "Firefox",
+                              "brave": "Brave", "vivaldi": "Vivaldi", "opera": "Opera"}
+            self.browser_map = {browser_labels[b]: b for b in detect_browsers() if b in browser_labels}
+            self.cookies_cb.config(values=["не использовать"] + list(self.browser_map.keys()))
+
+            # --- папка
+            ttk.Label(frm, text="Папка для сохранения:").grid(row=9, column=0, sticky="w", **pad)
+            row5 = ttk.Frame(frm)
+            row5.grid(row=10, column=0, columnspan=3, sticky="ew", padx=12)
+            row5.columnconfigure(0, weight=1)
+            self.folder_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
+            ttk.Entry(row5, textvariable=self.folder_var).grid(row=0, column=0, sticky="ew")
+            ttk.Button(row5, text="Обзор…", command=self.pick_folder).grid(row=0, column=1, padx=(8, 0))
+
+            # --- прогресс
+            self.progress = ttk.Progressbar(frm, mode="determinate", maximum=1000)
+            self.progress.grid(row=11, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
+            self.progress_label = tk.Label(frm, text="", anchor="w", fg="#555555")
+            self.progress_label.grid(row=12, column=0, columnspan=3, sticky="ew", padx=12)
+
+            # --- статус
+            self.status_var = tk.StringVar(value="Вставьте ссылку и нажмите «Найти видео».")
+            self.status_label = tk.Label(frm, textvariable=self.status_var, anchor="w",
+                                         justify="left", wraplength=580, fg="#333333")
+            self.status_label.grid(row=13, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
+
+            # --- кнопки
+            row10 = ttk.Frame(frm)
+            row10.grid(row=14, column=0, columnspan=3, pady=(4, 0))
+            self.btn_download = ttk.Button(row10, text="Скачать", command=self.start_download, state="disabled")
+            self.btn_download.grid(row=0, column=0, ipadx=20, padx=6)
+            self.btn_cancel = ttk.Button(row10, text="Отмена", command=self.cancel, state="disabled")
+            self.btn_cancel.grid(row=0, column=1, padx=6)
+            self.btn_open = ttk.Button(row10, text="Открыть папку", command=self.open_folder, state="disabled")
+            self.btn_open.grid(row=0, column=2, padx=6)
+
+            frm.columnconfigure(0, weight=1)
+
+        # -------------------------------------------------- вспомогательные
+
+        def ui(self, fn):
+            self.root.after(0, fn)
+
+        def set_busy(self, busy):
+            self.busy = busy
+            state_fetch = "normal" if not busy else "disabled"
+            self.btn_fetch.config(state=state_fetch)
+            self.url_entry.config(state=state_fetch)
+            self.btn_download.config(state="normal" if (not busy and self.options) else "disabled")
+            self.btn_cancel.config(state="normal" if busy else "disabled")
+            if not busy:
+                self.progress.stop()
+
+        def set_status(self, text):
+            self.status_var.set(text)
+
+        def set_progress(self, got, total, speed, eta):
+            if total:
+                self.progress.config(mode="determinate", maximum=total, value=min(got, total))
+                pct = f"{got / total * 100:.0f}% · " if total else ""
+                extra = f" · {_fmt_size(speed)}" if speed else ""
+                eta_s = f" · осталось {_fmt_eta(eta)}" if eta is not None else ""
+                self.progress_label.config(text=f"{pct}{_fmt_size(got)} из {_fmt_size(total)}{extra}{eta_s}")
+            else:
+                if str(self.progress.cget("mode")) != "indeterminate":
+                    self.progress.config(mode="indeterminate")
+                    self.progress.start(40)
+                self.progress_label.config(text=f"Загружено {_fmt_size(got)}")
+
+        def progress_reset(self):
+            self.progress.config(mode="determinate", maximum=1000, value=0)
+            self.progress_label.config(text="")
+
+        # ------------------------------------------------------- действия
+
+        def paste_url(self):
+            try:
+                self.url_var.set(self.root.clipboard_get().strip())
+            except Exception:
+                self.set_status("Буфер обмена пуст.")
+
+        def pick_folder(self):
+            d = filedialog.askdirectory(initialdir=self.folder_var.get() or os.path.expanduser("~"))
+            if d:
+                self.folder_var.set(os.path.normpath(d))
+
+        def open_folder(self):
+            d = self.folder_var.get()
+            if d and os.path.isdir(d):
+                os.startfile(d)
+
+        def _selected_browser(self):
+            return self.browser_map.get(self.cookies_var.get())
+
+        def _is_mp3_mode(self):
+            return self.mode_var.get().startswith("Только звук")
+
+        def _mp3_bitrate(self):
+            return self.bitrate_var.get().split()[0]  # "320" из "320 кбит/с"
+
+        def on_mode_change(self):
+            mp3 = self._is_mp3_mode()
+            self.bitrate_cb.config(state="readonly" if mp3 else "disabled")
+            self.cover_check.config(state="normal" if mp3 else "disabled")
+            self.quality_cb.config(state="disabled" if mp3 else
+                                   ("readonly" if self.options else "disabled"))
+
+        def fetch(self):
+            if self.busy or yt_dlp is None:
+                if yt_dlp is None:
+                    self.set_status("Ошибка: модуль yt-dlp не найден.")
+                return
+            url = self.url_var.get().strip()
+            if not url:
+                self.set_status("Сначала вставьте ссылку на видео.")
+                return
+            self.set_busy(True)
+            self.options = []
+            self.current_clients = None
+            self.quality_cb.config(state="disabled")
+            self.quality_var.set("")
+            self.progress_reset()
+            self.set_status("Получаю информацию о видео…")
+            threading.Thread(target=self._worker_fetch, args=(url, self._selected_browser()),
+                             daemon=True).start()
+
+        def _worker_fetch(self, url, cookies):
+            def warn_cb(text):
+                self.ui(lambda: self.set_status(text))
+
+            try:
+                info, was_playlist, clients = fetch_info(url, cookies_browser=cookies, warn=warn_cb)
+            except yt_dlp.utils.YoutubeDLError as e:
+                msg = str(e)
+                self.ui(lambda: self._fetch_failed(msg))
+                return
+            except Exception:
+                self.ui(lambda: self._fetch_failed(traceback.format_exc(limit=3)))
+                return
+            options = build_quality_options(info)
+            title = info.get("title") or "без названия"
+            dur = _fmt_duration(info.get("duration"))
+            self.ui(lambda: self._fetch_done(options, title, dur, was_playlist, clients))
+
+        def _fetch_failed(self, msg):
+            # сбрасываем варианты качества, чтобы «Скачать» не оставалась
+            # активной для новой ссылки со старыми форматами
+            self.options = []
+            self.current_clients = None
+            self.set_busy(False)
+            self.set_status(f"Ошибка:{error_hint(msg)}\n{msg[:300]}")
+
+        def _fetch_done(self, options, title, dur, was_playlist, clients):
+            # сначала заполняем варианты качества — set_busy(False) активирует
+            # кнопку «Скачать», только если список непустой
+            self.options = options
+            self.current_clients = clients
+            self.set_busy(False)
+            labels = [o["label"] for o in options]
+            self.quality_cb.config(values=labels,
+                                   state="disabled" if self._is_mp3_mode() else "readonly")
+            self.quality_var.set(labels[0])
+            prefix = "Это плейлист — будет скачано первое видео. " if was_playlist else ""
+            via = f" (использован клиент YouTube: {clients[0]})" if clients else ""
+            self.set_status(f"{prefix}Найдено: «{title}»" + (f" (длительность {dur})" if dur else "") +
+                            f".{via} Выберите качество и нажмите «Скачать».")
+
+        def cancel(self):
+            self.cancel_flag = True
+            self.set_status("Отмена…")
+
+        def start_download(self):
+            if self.busy:
+                return
+            url = self.url_var.get().strip()
+            folder = self.folder_var.get().strip()
+            label = self.quality_var.get()
+            if not url:
+                self.set_status("Нет ссылки.")
+                return
+            if not os.path.isdir(folder):
+                self.set_status("Папка для сохранения не существует — выберите другую.")
+                return
+            opt = next((o for o in self.options if o["label"] == label), self.options[0])
+            mp3 = self._is_mp3_mode()
+            bitrate = self._mp3_bitrate() if mp3 else ""
+            embed_cover = bool(self.cover_var.get()) if mp3 else False
+            what = f"MP3 {bitrate} кбит/с" if mp3 else label
+            self.cancel_flag = False
+            self._dl_is_mp3 = mp3
+            self.set_busy(True)
+            self.progress_reset()
+            self.btn_open.config(state="disabled")
+            self.set_status(f"Загрузка ({what})…")
+            threading.Thread(target=self._worker_download,
+                             args=(url, opt, folder, self._selected_browser(),
+                                   mp3, bitrate, embed_cover),
+                             daemon=True).start()
+
+        def _hook(self, d):
+            if self.cancel_flag:
+                raise yt_dlp.utils.DownloadCancelled("Отменено пользователем")
+            st = d.get("status")
+            if st == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                self.ui(lambda: self.set_progress(d.get("downloaded_bytes") or 0, total,
+                                                  d.get("speed"), d.get("eta")))
+            elif st == "finished":
+                self.ui(lambda: self._merge_phase())
+
+        def _merge_phase(self):
+            self.progress.config(mode="indeterminate")
+            self.progress.start(40)
+            self.progress_label.config(text="")
+            if self._dl_is_mp3:
+                self.set_status("Конвертация звука в MP3 (ffmpeg)…")
+            else:
+                self.set_status("Склейка видео и звука через ffmpeg (без потери качества)…")
+
+        def _worker_download(self, url, opt, folder, cookies, mp3=False, bitrate="", embed_cover=False):
+            def pp_hook(d):
+                if d.get("status") == "started" and d.get("postprocessor") == "Merger":
+                    self.ui(self._merge_phase)
+
+            def warn_cb(text):
+                self.ui(lambda: self.set_status(text))
+
+            base_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "noprogress": True,
+                "noplaylist": True,
+                "playlist_items": "1",
+                "format": opt["fmt"],
+                "outtmpl": {"default": os.path.join(folder, "%(title)s.%(ext)s")},
+                "ffmpeg_location": find_ffmpeg(),
+                "retries": 5,
+                "fragment_retries": 5,
+                "socket_timeout": 30,
+                "concurrent_fragment_downloads": 4,
+                # проверять выбранные форматы перед скачиванием: если поток
+                # оказался с DRM (бывает у Vimeo), автоматически берётся следующий
+                "check_formats": "selected",
+                "progress_hooks": [self._hook],
+                "postprocessor_hooks": [pp_hook],
+            }
+            if mp3:
+                # только звук + перекодирование в MP3 через ffmpeg (libmp3lame);
+                # «high» в format_id помогает сайтам без метаданных (OK.ru)
+                base_opts["format"] = "bestaudio[format_id*=high]/bestaudio/best"
+                pps = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                        "preferredquality": bitrate}]
+                if embed_cover:
+                    base_opts["writethumbnail"] = True
+                    pps.append({"key": "EmbedThumbnail", "already_have_thumbnail": False})
+                base_opts["postprocessors"] = pps
+            try:
+                info, _clients = run_ydl(url, base_opts, download=True,
+                                         clients_hint=self.current_clients,
+                                         cookies_browser=cookies,
+                                         warn=warn_cb)
+                req = (info.get("requested_downloads") or [{}])[0]
+                path = req.get("filepath") or req.get("filename") or ""
+                self.ui(lambda: self._download_done(path))
+            except yt_dlp.utils.DownloadCancelled:
+                self.ui(self._download_cancelled)
+            except yt_dlp.utils.YoutubeDLError as e:
+                msg = str(e)
+                self.ui(lambda: self._download_failed(msg))
+            except Exception:
+                self.ui(lambda: self._download_failed(traceback.format_exc(limit=3)))
+
+        def _download_done(self, path):
+            self.set_busy(False)
+            self.progress_label.config(text="")
+            self.btn_open.config(state="normal")
+            if path:
+                self.set_status(f"Готово! Файл сохранён:\n{path}")
+            else:
+                self.set_status("Готово!")
+
+        def _download_cancelled(self):
+            self.set_busy(False)
+            self.set_status("Загрузка отменена.")
+
+        def _download_failed(self, msg):
+            self.set_busy(False)
+            self.set_status(f"Ошибка:{error_hint(msg)}\n{msg[:300]}")
+            messagebox.showerror(APP_TITLE, msg[:1200] + error_hint(msg), parent=self.root)
+
+    root = tk.Tk()
+    instance = App(root)
+    if test_hook:
+        test_hook(root, instance)
+        root.destroy()
+        return
+    root.mainloop()
+
+
+# --------------------------------------------------------------- selftest
+# Запуск: программа.exe --selftest [URL] --log PATH [--outdir DIR]
+# Работает без GUI: проверяет yt-dlp/ffmpeg и (если задан URL) скачивает
+# фрагмент видео. Результат пишет в файл лога, код возврата 0/1.
+
+
+def run_selftest(url=None, log_path=None, out_dir=None, mp3=False):
+    import tempfile
+
+    lines = []
+    ok = True
+
+    def check(name, cond, detail=""):
+        nonlocal ok
+        lines.append(f"[{'OK' if cond else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+        if not cond:
+            ok = False
+
+    try:
+        ytdlp_ver = yt_dlp.version.__version__ if yt_dlp else ""
+    except Exception:
+        ytdlp_ver = "?"
+    check("yt-dlp импортирован", yt_dlp is not None, ytdlp_ver)
+    try:
+        import curl_cffi
+        check("curl_cffi (имперсонация браузера)", True, curl_cffi.__version__)
+    except Exception as e:
+        check("curl_cffi (имперсонация браузера)", False, str(e)[:80])
+    ff = find_ffmpeg()
+    ff_found = ff != "ffmpeg" or bool(subprocess.run(["where", "ffmpeg"], capture_output=True).returncode == 0)
+    check("ffmpeg найден", ff_found, ff)
+    if ff_found:
+        try:
+            r = subprocess.run([ff, "-version"], capture_output=True, timeout=20)
+            first = (r.stdout or b"").decode("utf-8", "ignore").splitlines()
+            check("ffmpeg запускается", r.returncode == 0, first[0] if first else "")
+        except Exception as e:
+            check("ffmpeg запускается", False, str(e))
+
+    if url:
+        out_dir = out_dir or tempfile.mkdtemp(prefix="ytdl_selftest_")
+
+        def opts_builder():
+            opts = {
+                "quiet": True, "no_warnings": True, "noprogress": True,
+                # bv+ba/b — фолбэк для сайтов без совмещённых форматов (Coub и др.)
+                "format": "bv*[height<=240]+ba/b[height<=240]/bv*+ba/b",
+                "outtmpl": {"default": os.path.join(out_dir, "selftest_%(id)s.%(ext)s")},
+                "ffmpeg_location": ff,
+                "retries": 2, "socket_timeout": 30,
+            }
+            if mp3:
+                opts["format"] = "bestaudio/best"
+                opts["writethumbnail"] = True
+                opts["postprocessors"] = [
+                    {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"},
+                    {"key": "EmbedThumbnail", "already_have_thumbnail": False},
+                ]
+            return opts
+
+        final_path = None
+        try:
+            info, _cl = run_ydl(url, opts_builder(), download=True, warn=lines.append)
+            req = (info.get("requested_downloads") or [{}])[0]
+            final_path = req.get("filepath") or req.get("filename")
+            size = os.path.getsize(final_path) if final_path and os.path.isfile(final_path) else 0
+            check("тестовая загрузка видео", size > 0, f"{final_path} ({_fmt_size(size)})")
+        except Exception as e:
+            check("тестовая загрузка видео", False, str(e)[:300])
+        finally:
+            # прибираем тестовые файлы
+            if out_dir and os.path.isdir(out_dir):
+                for name in os.listdir(out_dir):
+                    try:
+                        os.remove(os.path.join(out_dir, name))
+                    except OSError:
+                        pass
+
+    text = ("SELFTEST " + ("PASSED" if ok else "FAILED") + "\n") + "\n".join(lines) + "\n"
+    if log_path:
+        try:
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError:
+            pass
+    try:
+        if sys.stdout:
+            sys.stdout.write(text)
+    except Exception:
+        pass
+    return 0 if ok else 1
+
+
+def main():
+    args = sys.argv[1:]
+    if "--selftest" in args:
+        url = None
+        log_path = None
+        out_dir = None
+        mp3 = False
+        i = args.index("--selftest")
+        rest = args[i + 1:]
+        j = 0
+        while j < len(rest):
+            a = rest[j]
+            if a == "--log" and j + 1 < len(rest):
+                log_path = rest[j + 1]
+                j += 2
+            elif a == "--outdir" and j + 1 < len(rest):
+                out_dir = rest[j + 1]
+                j += 2
+            elif a == "--mp3":
+                mp3 = True
+                j += 1
+            elif not a.startswith("-") and url is None:
+                url = a
+                j += 1
+            else:
+                j += 1
+        sys.exit(run_selftest(url, log_path, out_dir, mp3=mp3))
+    run_gui()
+
+
+if __name__ == "__main__":
+    main()
