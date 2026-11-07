@@ -5,6 +5,7 @@ GUI на tkinter, движок загрузки — yt-dlp, склейка ви�
 (без перекодирования, качество остаётся исходным).
 """
 
+import json
 import os
 import re
 import subprocess
@@ -16,7 +17,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_TITLE = "GiVideo — загрузчик видео из YouTube, VK, Rutube, Vimeo, OK, TikTok, Дзен"
+APP_TITLE = "GiVideo - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
 THEME_DARK = {
@@ -410,6 +411,68 @@ def _vimeo_player_url(url):
     return f"https://player.vimeo.com/video/{m.group(1)}"
 
 
+def _instagram_embed_info(url):
+    """Запасной анонимный путь для Instagram: embed-страница поста
+    (instagram.com/p/<id>/embed/captioned/) часто отдаёт прямую mp4-ссылку
+    даже тогда, когда основная страница требует входа.
+
+    Возвращает (cdn_url, title, post_id) или None. Только для Reels/постов —
+    у Stories embed-страницы нет, им нужны cookies."""
+    m = re.search(r"instagram\.com/(?:p|tv|reels?)/([^/?#&]+)", url)
+    if not m:
+        return None
+    post_id = m.group(1)
+    try:
+        from curl_cffi import requests as creq
+        r = creq.get(f"https://www.instagram.com/p/{post_id}/embed/captioned/",
+                     impersonate="chrome", timeout=30)
+    except Exception:
+        return None
+    if r.status_code != 200:
+        return None
+    html = r.text
+
+    def _unesc(s):
+        prev = None
+        while s != prev and len(s) < 4096:
+            prev = s
+            try:
+                s = json.loads(f'"{s}"')
+            except Exception:
+                break
+        return s
+
+    cdn = None
+    for pat in (r'"video_url":"((?:[^"\\]|\\.)*)"',
+                r'"playable_url":"((?:[^"\\]|\\.)*)"',
+                # URL может быть многократно JSON-экранирован (contextJSON —
+                # JSON внутри JSON): допускаем любые \ / внутри, _unesc раскрутит;
+                # хвостовые \ срезаем — они от экранированной закрывающей кавычки
+                r'(https:[^"\'\s<>]+?\.(?:mp4|mov)[^"\'\s<>]*)'):
+        for raw in re.findall(pat, html):
+            u = _unesc(raw.rstrip("\\"))
+            if u.startswith("http") and ("fbcdn" in u or "cdninstagram" in u):
+                cdn = u
+                break
+        if cdn:
+            break
+    if not cdn:
+        return None
+
+    og = re.search(r'property="og:title" content="([^"]+)"', html)
+    ttl = re.search(r"<title[^>]*>([^<]+)</title>", html)
+    user = re.search(r'"username":"([^"]+)"', html) or \
+        re.search(r'\\+"username\\+":\\+"([^"\\]+?)\\+"', html)
+    title = _unesc(og.group(1)).strip() if og else ""
+    if not title and user:
+        title = f"Video by {_unesc(user.group(1))}"
+    if not title and ttl:
+        t = re.sub(r"\s*[•·|]\s*Instagram\s*$", "", _unesc(ttl.group(1))).strip()
+        if t and t.lower() != "instagram":
+            title = t
+    return cdn, title or f"Instagram {post_id}", post_id
+
+
 def _normalize_url(url):
     """Приводит ссылки к виду, который понимают экстракторы yt-dlp.
 
@@ -417,6 +480,25 @@ def _normalize_url(url):
     if "m.dzen.ru" in url:
         url = url.replace("m.dzen.ru", "dzen.ru", 1)
     return url
+
+
+def _install_cyrillic_shortcuts(root):
+    """Ctrl+V/C/X/A на кириллической раскладке: Tk матчит ярлыки по
+    латинским символам (<Control-Key-v>), которых на русской раскладке
+    не существует — добавляем кириллическим клавишам те же виртуальные
+    события (ЙЦУКЕН: клавиша V = «м», C = «с», X = «ч», A = «ф»)."""
+    for keysyms, vevent in (
+        (("Cyrillic_em", "Cyrillic_EM"), "<<Paste>>"),
+        (("Cyrillic_es", "Cyrillic_ES"), "<<Copy>>"),
+        (("Cyrillic_che", "Cyrillic_CHE"), "<<Cut>>"),
+        (("Cyrillic_ef", "Cyrillic_EF"), "<<SelectAll>>"),
+    ):
+        for s in keysyms:
+            for mod in ("Control-KeyPress-", "Control-Shift-KeyPress-"):
+                try:
+                    root.tk.call("event", "add", vevent, f"<{mod}{s}>")
+                except Exception:
+                    pass
 
 
 def _safe_filename(name, max_len=180):
@@ -491,12 +573,38 @@ def _attempt_sequence(clients_hint, cookies_browser):
 
 
 def run_ydl(url, base_opts, download, clients_hint=None, cookies_browser=None, warn=None):
-    """Извлечение/скачивание с перебором клиентов YouTube при проверке «робот»
-    и с повтором через плеерный URL для Vimeo (анонимный API Vimeo закрыт).
+    """Извлечение/скачивание с перебором клиентов YouTube при проверке «робот»,
+    с повтором через плеерный URL для Vimeo (анонимный API Vimeo закрыт) и
+    с запасной анонимной embed-страницей для Instagram.
 
     Возвращает (info, использованные_клиенты)."""
     first_err = None
     bot_err = None
+
+    def _try_instagram_embed(msg):
+        """Если Instagram не отдал видео анонимно — пробуем embed-страницу."""
+        if "instagram" not in msg.lower():
+            return None
+        fb = _instagram_embed_info(url)
+        if not fb:
+            return None
+        cdn, title, post_id = fb
+        if warn:
+            warn("Instagram: основная страница требует вход — пробую анонимную "
+                 "embed-страницу поста…")
+        opts = {k: v for k, v in base_opts.items() if k != "cookiesfrombrowser"}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl2:
+                info = ydl2.extract_info(cdn, download=download)
+            if isinstance(info, dict):
+                if not download:
+                    info["title"] = title
+                    info["id"] = post_id
+                return info, None
+        except Exception:
+            pass
+        return None
+
     for clients, cookies in _attempt_sequence(clients_hint, cookies_browser):
         opts = dict(base_opts)
         if clients:
@@ -539,8 +647,14 @@ def run_ydl(url, base_opts, download, clients_hint=None, cookies_browser=None, w
                         bot_err = e
                         break  # пробуем следующий клиент
                     if clients is None and not cookies and not urls_to_try:
+                        fb_info = _try_instagram_embed(msg)
+                        if fb_info:
+                            return fb_info
                         raise first_err
                     break  # следующая попытка (следующий клиент/куки/URL)
+    fb_info = _try_instagram_embed(str(bot_err or first_err or ""))
+    if fb_info:
+        return fb_info
     raise bot_err or first_err
 
 
@@ -570,6 +684,8 @@ def fetch_info(url, cookies_browser=None, warn=None):
 
 def error_hint(msg):
     m = msg.lower()
+    # сначала сайт-специфичные ветки, затем общие эвристики: подстроки вроде
+    # «age» (совпадает с «page») не должны перехватывать чужие сообщения
     if _is_bot_check(msg):
         return ("\nYouTube требует проверку «вы не робот». В поле «Cookies браузера» выберите браузер, "
                 "в котором вы залогинены в YouTube, и нажмите «Найти видео» ещё раз.")
@@ -579,8 +695,6 @@ def error_hint(msg):
                 "в поле «Cookies браузера» браузер, где вы залогинены на Vimeo, и повторите.")
     if "app bound" in m or "failed to decrypt" in m or ("cookie" in m and "decrypt" in m):
         return "\nНе удалось прочитать cookies браузера. Попробуйте другой браузер (например, Edge или Firefox)."
-    if "sign in" in m or "age" in m or "private" in m:
-        return "\nВозможно, видео требует входа в аккаунт или имеет возрастное ограничение."
     if "vimeo" in m and ("drm" in m or "not available" in m):
         return ("\nВсе потоки этого Vimeo-видео закрыты DRM-защитой и без входа не скачиваются. "
                 "Выберите в поле «Cookies браузера» браузер, где вы залогинены на Vimeo, и повторите.")
@@ -594,6 +708,17 @@ def error_hint(msg):
         return ("\nДзен не отдал данные видео (защита от ботов или видео недоступно). "
                 "Откройте ссылку в браузере — видео должно проигрываться. Если Дзен требует вход, "
                 "выберите в поле «Cookies браузера» браузер, где вы залогинены в Яндекс, и повторите.")
+    if "instagram" in m:
+        if "rate-limit" in m or "rate limit" in m or "429" in m:
+            return ("\nInstagram временно ограничил доступ с этого IP — слишком много анонимных "
+                    "запросов. Подождите 10–15 минут и повторите, либо выберите в поле "
+                    "«Cookies браузера» браузер, где вы залогинены в Instagram.")
+        return ("\nInstagram не отдал это видео анонимно: оно требует входа или аккаунт закрытый. "
+                "Откройте ссылку в браузере — если видео там проигрывается, выберите в поле "
+                "«Cookies браузера» браузер, где вы залогинены в Instagram, и нажмите «Найти видео» "
+                "ещё раз. Stories всегда доступны только после входа.")
+    if "sign in" in m or "age" in m or "private" in m:
+        return "\nВозможно, видео требует входа в аккаунт или имеет возрастное ограничение."
     if "unavailable" in m or "404" in m:
         return "\nВидео недоступно: проверьте ссылку."
     if "ffmpeg" in m:
@@ -646,7 +771,7 @@ def run_gui(test_hook=None):
             root.rowconfigure(0, weight=1)
 
             # --- ссылка
-            ttk.Label(frm, text="Ссылка на видео (YouTube / VK / Rutube / Vimeo / OK / TikTok / Дзен):").grid(
+            ttk.Label(frm, text="Ссылка на видео Youtube, VK, Rutube, OK, TikTok, Дзен, insta").grid(
                 row=0, column=0, columnspan=3, sticky="w", **pad)
             self.url_var = tk.StringVar()
             self.url_entry = ttk.Entry(frm, textvariable=self.url_var)
@@ -657,8 +782,10 @@ def run_gui(test_hook=None):
             row2.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 8))
             row2.columnconfigure(0, weight=1)
             ttk.Button(row2, text="Вставить из буфера", command=self.paste_url).grid(row=0, column=1)
+            self.btn_clear = ttk.Button(row2, text="Очистить", command=self.clear_url)
+            self.btn_clear.grid(row=0, column=2, padx=(8, 0))
             self.btn_fetch = ttk.Button(row2, text="Найти видео", command=self.fetch)
-            self.btn_fetch.grid(row=0, column=2, padx=(8, 0))
+            self.btn_fetch.grid(row=0, column=3, padx=(8, 0))
 
             # --- качество
             ttk.Label(frm, text="Качество:").grid(row=3, column=0, sticky="w", **pad)
@@ -704,7 +831,8 @@ def run_gui(test_hook=None):
             row5.grid(row=10, column=0, columnspan=3, sticky="ew", padx=12)
             row5.columnconfigure(0, weight=1)
             self.folder_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
-            ttk.Entry(row5, textvariable=self.folder_var).grid(row=0, column=0, sticky="ew")
+            self.folder_entry = ttk.Entry(row5, textvariable=self.folder_var)
+            self.folder_entry.grid(row=0, column=0, sticky="ew")
             ttk.Button(row5, text="Обзор…", command=self.pick_folder).grid(row=0, column=1, padx=(8, 0))
 
             # --- прогресс
@@ -740,6 +868,21 @@ def run_gui(test_hook=None):
 
             frm.columnconfigure(0, weight=1)
 
+            # фокус сразу в поле ссылки: чтобы Ctrl+V работал без клика по полю
+            self.url_entry.focus_set()
+
+            # Ctrl+V/C/X/A — на любой раскладке. Реальное событие русской
+            # раскладки выглядит как keycode=0, keysym='??', char='v'
+            # (и Alt-бит в state!) — поэтому ловим ВСЕ клавиши (<Key>) и
+            # распознаём ярлыки по keycode + char + keysym вместе.
+            _install_cyrillic_shortcuts(self.root)
+            for w in (self.url_entry, self.folder_entry):
+                w.bind("<Key>", self._entry_shortcuts)
+            self.root.bind("<Key>", self._layout_shortcuts)
+
+            # при открытии: если в буфере обмена ссылка — сразу в поле
+            self._autofill_from_clipboard()
+
         # -------------------------------------------------- вспомогательные
 
         def ui(self, fn):
@@ -749,6 +892,7 @@ def run_gui(test_hook=None):
             self.busy = busy
             state_fetch = "normal" if not busy else "disabled"
             self.btn_fetch.config(state=state_fetch)
+            self.btn_clear.config(state=state_fetch)
             self.url_entry.config(state=state_fetch)
             self.btn_download.config(state="normal" if (not busy and self.options) else "disabled")
             self.btn_cancel.config(state="normal" if busy else "disabled")
@@ -843,6 +987,113 @@ def run_gui(test_hook=None):
                 self.url_var.set(self.root.clipboard_get().strip())
             except Exception:
                 self.set_status("Буфер обмена пуст.")
+
+        def clear_url(self):
+            self.url_var.set("")
+            self.url_entry.focus_set()
+
+        def _autofill_from_clipboard(self):
+            """При открытии программы: если в буфере обмена уже ссылка —
+            подставляем её в поле (произвольный текст не трогаем)."""
+            try:
+                clip = (self.root.clipboard_get() or "").strip()
+            except Exception:
+                return
+            if (clip and "\n" not in clip and len(clip) <= 2000
+                    and clip.lower().startswith(("http://", "https://", "www."))):
+                self.url_var.set(clip)
+                self.set_status("В буфере обмена найдена ссылка — она уже в поле. "
+                                "Нажмите «Найти видео».")
+
+        def _global_paste(self, event=None):
+            """Ctrl+V, когда фокус не в текстовом поле (кнопка, окно),
+            вставляет ссылку в поле адреса — как «Вставить из буфера»."""
+            w = self.root.focus_get()
+            if w is not None and w.winfo_class() in ("Entry", "Text", "TEntry"):
+                return None  # текстовое поле обработает вставку само
+            try:
+                text = self.root.clipboard_get().strip()
+            except Exception:
+                return None
+            if text:
+                self.url_var.set(text)
+            return None
+
+        def _paste_text(self, w):
+            try:
+                text = self.root.clipboard_get()
+            except Exception:
+                return
+            if not text:
+                return
+            try:
+                if w.selection_present():
+                    w.delete("sel.first", "sel.last")
+            except Exception:
+                pass
+            w.insert(w.index("insert"), text)
+            w.icursor("end")
+
+        def _entry_shortcuts(self, event):
+            """Ctrl+V/C/X/A в полях ввода — по keycode + char + keysym
+            вместе: событие русской раскладки несёт keycode=0,
+            keysym='??', char='v', и обычные бинды его не матчат."""
+            if not (event.state & 0x0004):  # нужен Ctrl
+                return None
+            w = event.widget
+            key = getattr(event, "keycode", 0) or 0
+            keysym = (getattr(event, "keysym", "") or "").lower()
+            ch = getattr(event, "char", "") or ""
+            paste = key == 0x56 or ch in ("v", "V", "\x16") or \
+                keysym in ("v", "cyrillic_em")
+            cut = key == 0x58 or ch in ("x", "X", "\x18") or \
+                keysym in ("x", "cyrillic_che")
+            copy = key == 0x43 or ch in ("c", "C", "\x03") or \
+                keysym in ("c", "cyrillic_es")
+            allsel = key == 0x41 or ch in ("a", "A", "\x01") or \
+                keysym in ("a", "cyrillic_ef")
+            if paste:
+                self._paste_text(w)
+                return "break"
+            if cut:
+                try:
+                    sel = w.selection_get()
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(sel)
+                    w.delete("sel.first", "sel.last")
+                except Exception:
+                    pass
+                return "break"
+            if copy:
+                try:
+                    sel = w.selection_get()
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(sel)
+                except Exception:
+                    pass
+                return "break"
+            if allsel:
+                try:
+                    w.selection_range(0, "end")
+                    w.icursor("end")
+                except Exception:
+                    pass
+                return "break"
+            return None
+
+        def _layout_shortcuts(self, event):
+            """Ctrl+V, когда фокус не в текстовом поле: вставляем ссылку."""
+            if not (event.state & 0x0004):  # нужен Ctrl
+                return None
+            key = getattr(event, "keycode", 0) or 0
+            keysym = (getattr(event, "keysym", "") or "").lower()
+            ch = getattr(event, "char", "") or ""
+            ok = key == 0x56 or ch in ("v", "V", "\x16") or \
+                keysym in ("v", "cyrillic_em")
+            if not ok:
+                return None
+            self._global_paste()
+            return "break"
 
         def pick_folder(self):
             d = filedialog.askdirectory(initialdir=self.folder_var.get() or os.path.expanduser("~"))

@@ -25,6 +25,8 @@ def hook(root, a):
         failures.append(f"старт: Скачать={st(a.btn_download)}")
     if st(a.btn_cancel) != "disabled":
         failures.append(f"старт: Отмена={st(a.btn_cancel)}")
+    if st(a.btn_clear) != "normal":
+        failures.append(f"старт: Очистить={st(a.btn_clear)}")
 
     # 2) успешная «Найти видео» — «Скачать» активна
     a.url_var.set("https://rutube.ru/video/xxx/")
@@ -64,6 +66,8 @@ def hook(root, a):
         failures.append(f"загрузка: Отмена={st(a.btn_cancel)}")
     if st(a.btn_fetch) != "disabled":
         failures.append(f"загрузка: Найти={st(a.btn_fetch)}")
+    if st(a.btn_clear) != "disabled":
+        failures.append(f"загрузка: Очистить={st(a.btn_clear)}")
 
     # 4) загрузка завершена — «Скачать» снова активна, «Открыть папку» доступна
     a._download_done("C:\\nonexistent\\file.mp4")
@@ -80,6 +84,45 @@ def hook(root, a):
         failures.append(f"после ошибки: Скачать={st(a.btn_download)}")
     if st(a.btn_fetch) != "normal":
         failures.append(f"после ошибки: Найти={st(a.btn_fetch)}")
+
+    # 6) Ctrl+V по keycode — работает на любой раскладке
+    root.clipboard_clear()
+    root.clipboard_append("https://paste.test/link")
+    a.url_var.set("")
+    a.url_entry.focus_set()
+    root.update()
+    a.url_entry.event_generate("<Control-KeyPress>", keycode=86, state=4)
+    root.update()
+    if a.url_var.get() != "https://paste.test/link":
+        failures.append(f"Ctrl+V в поле по keycode: url_var={a.url_var.get()!r}")
+    # фокус на кнопке — вставляет в поле ссылки
+    a.url_var.set("")
+    a.btn_fetch.focus_set()
+    root.update()
+    root.event_generate("<Control-KeyPress>", keycode=86, state=4)
+    root.update()
+    if a.url_var.get() != "https://paste.test/link":
+        failures.append(f"Ctrl+V с фокусом на кнопке: url_var={a.url_var.get()!r}")
+    # Ctrl+A по keycode — выделить всё (поле в фокусе, как у пользователя)
+    a.url_entry.focus_set()
+    root.update()
+    a.url_entry.event_generate("<Control-KeyPress>", keycode=65, state=4)
+    root.update()
+    if not a.url_entry.selection_present():
+        failures.append("Ctrl+A по keycode: ничего не выделено")
+
+    # 7) русская раскладка: реальная форма события — keycode=0, keysym='??',
+    #    char='v', в state Alt-бит (0xc). Проверяем хендлер фейковым событием
+    import types
+
+    fake = types.SimpleNamespace(keycode=0, keysym="??", state=0xc,
+                                 char="v", widget=a.url_entry)
+    a.url_var.set("")
+    a._entry_shortcuts(fake)
+    if a.url_var.get() != "https://paste.test/link":
+        failures.append(f"Ctrl+V русская раскладка: url_var={a.url_var.get()!r}")
+    if "Cyrillic_em" not in str(root.tk.call("event", "info", "<<Paste>>")):
+        failures.append("маппинг <<Paste>> не содержит кириллическую клавишу")
 
 
 app.run_gui(test_hook=hook)
