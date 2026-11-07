@@ -18,6 +18,21 @@ except ImportError:
 
 APP_TITLE = "GiVideo — загрузчик видео из YouTube, VK, Rutube, Vimeo, OK, TikTok, Дзен"
 
+# Палитра тёмной темы (светлая — системные цвета по умолчанию)
+THEME_DARK = {
+    "bg": "#2b2b2b",        # окно и панели
+    "fg": "#e8e8e8",        # основной текст
+    "muted": "#a8a8a8",     # вторичный текст (строка прогресса)
+    "status": "#d0d0d0",    # строка статуса
+    "field_bg": "#3a3a3a",  # поля ввода и выпадающие списки
+    "field_fg": "#e8e8e8",
+    "button_bg": "#3f3f46",
+    "button_fg": "#e8e8e8",
+    "button_active": "#4b4b54",
+    "accent": "#4a9eff",    # полоса прогресса
+    "trough": "#3a3a3a",
+}
+
 
 def _build_ca_bundle():
     """certifi + наши дополнительные промежуточные сертификаты.
@@ -267,6 +282,7 @@ def build_quality_options(info):
         "label": "Лучшее доступное (как в источнике)",
         "fmt": best_fmt,
         "height": None,
+        "container": None,
     }]
 
     best_audio = _best_audio(info)
@@ -327,6 +343,7 @@ def build_quality_options(info):
                 "label": f"{word} качество · {fam} · .{container}",
                 "fmt": fmt,
                 "height": None,
+                "container": container,
             })
 
     for h in sorted(by_height, reverse=True):
@@ -363,6 +380,7 @@ def build_quality_options(info):
                 "label": f"{h}p{fps_tag} · {fam} · .{container}",
                 "fmt": fmt,
                 "height": h,
+                "container": container,
             })
     return options
 
@@ -399,6 +417,53 @@ def _normalize_url(url):
     if "m.dzen.ru" in url:
         url = url.replace("m.dzen.ru", "dzen.ru", 1)
     return url
+
+
+def _safe_filename(name, max_len=180):
+    """Готовит название ролика к имени файла: запрещённые в Windows
+    символы → '_', хвостовые точки/пробелы, ограничение длины,
+    зарезервированные имена (CON, NUL, …)."""
+    name = re.sub(r'[<>:"/\\|?*]', "_", name).strip(" .")
+    if len(name) > max_len:
+        name = name[:max_len].rstrip(" .")
+    up = name.upper()
+    if up in ("CON", "PRN", "AUX", "NUL") or up.split(".")[0] in (
+            "COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2"):
+        name = "_" + name
+    return name or "video"
+
+
+def _unique_base(folder, base, ext=None):
+    """Свободное имя файла без расширения: при конфликте добавляет
+    ' (1)', ' (2)'… чтобы старые файлы не перезаписывались.
+
+    ext известен — конфликт по точному имени; ext=None (итоговое
+    расширение определит yt-dlp) — конфликт по имени с любым расширением."""
+    if ext:
+        candidate, n = base, 1
+        while os.path.exists(os.path.join(folder, f"{candidate}.{ext}")):
+            candidate = f"{base} ({n})"
+            n += 1
+            if n > 999:
+                break
+        return candidate
+    try:
+        files = os.listdir(folder)
+    except OSError:
+        return base
+
+    def clash(cand):
+        low = cand.lower()
+        cl = low + "."
+        return any(f.lower() == low or f.lower().startswith(cl) for f in files)
+
+    candidate, n = base, 1
+    while clash(candidate):
+        candidate = f"{base} ({n})"
+        n += 1
+        if n > 999:
+            break
+    return candidate
 
 
 def detect_browsers():
@@ -561,6 +626,9 @@ def run_gui(test_hook=None):
             self.last_folder = None
             self._dl_is_mp3 = False
             self._last_progress = None
+            self._video_title = ""
+            self.style = ttk.Style(self.root)
+            self._orig_theme = self.style.theme_use()
 
             root.title(APP_TITLE)
             root.minsize(620, 500)
@@ -661,6 +729,15 @@ def run_gui(test_hook=None):
             self.btn_open = ttk.Button(row10, text="Открыть папку", command=self.open_folder, state="disabled")
             self.btn_open.grid(row=0, column=2, padx=6)
 
+            # --- тема
+            theme_row = ttk.Frame(frm)
+            theme_row.grid(row=15, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
+            ttk.Label(theme_row, text="Тёмная тема:").grid(row=0, column=0)
+            self.dark_var = tk.BooleanVar(value=False)
+            ttk.Checkbutton(theme_row, variable=self.dark_var,
+                            command=lambda: self._apply_theme(self.dark_var.get())).grid(
+                row=0, column=1, padx=(6, 0))
+
             frm.columnconfigure(0, weight=1)
 
         # -------------------------------------------------- вспомогательные
@@ -680,6 +757,65 @@ def run_gui(test_hook=None):
 
         def set_status(self, text):
             self.status_var.set(text)
+
+        def _set_dark_titlebar(self, dark):
+            """Окрашивает заголовок окна через DWM (Windows 10 1809+)."""
+            try:
+                from ctypes import windll
+                hwnd = windll.user32.GetParent(self.root.winfo_id())
+                value = ctypes.c_int(1 if dark else 0)
+                for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (19 — старые сборки)
+                    if windll.dwmapi.DwmSetWindowAttribute(
+                            hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                        break
+            except Exception:
+                pass
+
+        def _apply_theme(self, dark):
+            """Тёмная тема — через стиль clam с явной палитрой; светлая —
+            возврат к системной теме, как было при запуске."""
+            self._set_dark_titlebar(dark)
+            style = self.style
+            if dark:
+                c = THEME_DARK
+                style.theme_use("clam")
+                style.configure(".", background=c["bg"], foreground=c["fg"],
+                                fieldbackground=c["field_bg"])
+                style.configure("TFrame", background=c["bg"])
+                style.configure("TLabel", background=c["bg"], foreground=c["fg"])
+                style.configure("TButton", background=c["button_bg"], foreground=c["button_fg"])
+                style.map("TButton",
+                          background=[("pressed", c["button_active"]),
+                                      ("active", c["button_active"])],
+                          foreground=[("disabled", "#888888")])
+                style.configure("TEntry", fieldbackground=c["field_bg"], foreground=c["field_fg"])
+                style.configure("TCombobox", fieldbackground=c["field_bg"],
+                                foreground=c["field_fg"], background=c["button_bg"],
+                                arrowcolor=c["fg"])
+                style.map("TCombobox",
+                          fieldbackground=[("readonly", c["field_bg"])],
+                          foreground=[("readonly", c["field_fg"])])
+                style.configure("TCheckbutton", background=c["bg"], foreground=c["fg"])
+                style.map("TCheckbutton", background=[("active", c["bg"])])
+                style.configure("Horizontal.TProgressbar", background=c["accent"],
+                                troughcolor=c["trough"], bordercolor=c["bg"],
+                                lightcolor=c["accent"], darkcolor=c["accent"])
+                self.root.configure(bg=c["bg"])
+                self.root.option_add("*TCombobox*Listbox.background", c["field_bg"])
+                self.root.option_add("*TCombobox*Listbox.foreground", c["field_fg"])
+                self.root.option_add("*TCombobox*Listbox.selectBackground", c["accent"])
+                self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+                self.progress_label.config(bg=c["bg"], fg=c["muted"])
+                self.status_label.config(bg=c["bg"], fg=c["status"])
+            else:
+                style.theme_use(self._orig_theme)
+                self.root.configure(bg="SystemButtonFace")
+                self.root.option_add("*TCombobox*Listbox.background", "SystemWindow")
+                self.root.option_add("*TCombobox*Listbox.foreground", "SystemWindowText")
+                self.root.option_add("*TCombobox*Listbox.selectBackground", "SystemHighlight")
+                self.root.option_add("*TCombobox*Listbox.selectForeground", "SystemHighlightText")
+                self.progress_label.config(bg="SystemButtonFace", fg="#555555")
+                self.status_label.config(bg="SystemButtonFace", fg="#333333")
 
         def set_progress(self, got, total, speed, eta):
             self._last_progress = (got, total, speed, eta)
@@ -784,6 +920,7 @@ def run_gui(test_hook=None):
             # кнопку «Скачать», только если список непустой
             self.options = options
             self.current_clients = clients
+            self._video_title = title or ""
             self.set_busy(False)
             labels = [o["label"] for o in options]
             self.quality_cb.config(values=labels,
@@ -815,6 +952,9 @@ def run_gui(test_hook=None):
             bitrate = self._mp3_bitrate() if mp3 else ""
             embed_cover = bool(self.cover_var.get()) if mp3 else False
             what = f"MP3 {bitrate} кбит/с" if mp3 else label
+            # уникальное имя: не трогаем уже скачанные файлы — « (1)», « (2)»…
+            ext = "mp3" if mp3 else (opt.get("container") or None)
+            out_base = _unique_base(folder, _safe_filename(self._video_title), ext)
             self.cancel_flag = False
             self._dl_is_mp3 = mp3
             self.set_busy(True)
@@ -823,7 +963,7 @@ def run_gui(test_hook=None):
             self.set_status(f"Загрузка ({what})…")
             threading.Thread(target=self._worker_download,
                              args=(url, opt, folder, self._selected_browser(),
-                                   mp3, bitrate, embed_cover),
+                                   mp3, bitrate, embed_cover, out_base),
                              daemon=True).start()
 
         def _hook(self, d):
@@ -846,7 +986,8 @@ def run_gui(test_hook=None):
             else:
                 self.set_status("Склейка видео и звука через ffmpeg (без потери качества)…")
 
-        def _worker_download(self, url, opt, folder, cookies, mp3=False, bitrate="", embed_cover=False):
+        def _worker_download(self, url, opt, folder, cookies, mp3=False, bitrate="",
+                             embed_cover=False, out_base=""):
             def pp_hook(d):
                 if d.get("status") == "started" and d.get("postprocessor") == "Merger":
                     self.ui(self._merge_phase)
@@ -861,7 +1002,7 @@ def run_gui(test_hook=None):
                 "noplaylist": True,
                 "playlist_items": "1",
                 "format": opt["fmt"],
-                "outtmpl": {"default": os.path.join(folder, "%(title)s.%(ext)s")},
+                "outtmpl": {"default": os.path.join(folder, (out_base or "%(title)s") + ".%(ext)s")},
                 "ffmpeg_location": find_ffmpeg(),
                 "retries": 5,
                 "fragment_retries": 5,
