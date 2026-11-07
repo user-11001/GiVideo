@@ -12,3 +12,8 @@ __pycache__/
 # Артефакты тестов/сборки
 selftest_result.txt
 *.log
+
+# Локальные рабочие файлы (не часть проекта)
+release_body.json
+asset_rename.json
+.zcode/
