@@ -521,6 +521,7 @@ def run_gui(test_hook=None):
             self.current_clients = None
             self.last_folder = None
             self._dl_is_mp3 = False
+            self._last_progress = None
 
             root.title(APP_TITLE)
             root.minsize(620, 500)
@@ -641,12 +642,14 @@ def run_gui(test_hook=None):
             self.status_var.set(text)
 
         def set_progress(self, got, total, speed, eta):
+            self._last_progress = (got, total, speed, eta)
             if total:
                 self.progress.config(mode="determinate", maximum=total, value=min(got, total))
-                pct = f"{got / total * 100:.0f}% · " if total else ""
-                extra = f" · {_fmt_size(speed)}" if speed else ""
+                pct = min(int(got / total * 100), 100)
+                extra = f" · {_fmt_speed(speed)}" if speed else ""
                 eta_s = f" · осталось {_fmt_eta(eta)}" if eta is not None else ""
-                self.progress_label.config(text=f"{pct}{_fmt_size(got)} из {_fmt_size(total)}{extra}{eta_s}")
+                self.progress_label.config(
+                    text=f"{pct}/100 % · {_fmt_size(got)} / {_fmt_size(total)}{extra}{eta_s}")
             else:
                 if str(self.progress.cget("mode")) != "indeterminate":
                     self.progress.config(mode="indeterminate")
@@ -797,7 +800,7 @@ def run_gui(test_hook=None):
         def _merge_phase(self):
             self.progress.config(mode="indeterminate")
             self.progress.start(40)
-            self.progress_label.config(text="")
+            # строку прогресса не очищаем: пользователь видит итог «100/100 %»
             if self._dl_is_mp3:
                 self.set_status("Конвертация звука в MP3 (ffmpeg)…")
             else:
@@ -858,7 +861,11 @@ def run_gui(test_hook=None):
 
         def _download_done(self, path):
             self.set_busy(False)
-            self.progress_label.config(text="")
+            # оставляем финальную строку прогресса «100/100 % · размер / размер»
+            if self._last_progress:
+                self.set_progress(*self._last_progress)
+            else:
+                self.progress_label.config(text="")
             self.btn_open.config(state="normal")
             if path:
                 self.set_status(f"Готово! Файл сохранён:\n{path}")
