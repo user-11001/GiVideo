@@ -1,4 +1,4 @@
-# GiVideo — загрузчик видео из YouTube, VK, Rutube, Vimeo, OK, TikTok
+# GiVideo — загрузчик видео из YouTube, VK, Rutube, Vimeo, OK, TikTok, Дзен
 
 Простая программа для Windows: вставляете ссылку на ролик, выбираете качество
 и папку — видео скачивается в исходном качестве (без перекодирования).
@@ -18,6 +18,7 @@
 - **Vimeo**: `vimeo.com/123456789`, `player.vimeo.com/video/…`
 - **OK.ru (Одноклассники)**: `ok.ru/video/12345678`, `ok.ru/live/…`
 - **TikTok**: `tiktok.com/@user/video/…`, короткие `vm.tiktok.com/…`
+- **Дзен**: `dzen.ru/video/watch/…`, `dzen.ru/media/watch/…` (мобильные `m.dzen.ru/…` тоже работают)
 
 ## Особенности TikTok
 

@@ -16,7 +16,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_TITLE = "GiVideo — загрузчик видео из YouTube, VK, Rutube, Vimeo, OK, TikTok"
+APP_TITLE = "GiVideo — загрузчик видео из YouTube, VK, Rutube, Vimeo, OK, TikTok, Дзен"
 
 
 def _build_ca_bundle():
@@ -354,6 +354,15 @@ def _vimeo_player_url(url):
     return f"https://player.vimeo.com/video/{m.group(1)}"
 
 
+def _normalize_url(url):
+    """Приводит ссылки к виду, который понимают экстракторы yt-dlp.
+
+    Дзен: мобильный хост m.dzen.ru экстрактором не матчится — заменяем на dzen.ru."""
+    if "m.dzen.ru" in url:
+        url = url.replace("m.dzen.ru", "dzen.ru", 1)
+    return url
+
+
 def detect_browsers():
     """Браузеры, чьи cookies можно использовать (по наличию папок профилей)."""
     la = os.environ.get("LOCALAPPDATA", "")
@@ -477,6 +486,10 @@ def error_hint(msg):
     if "unexpected response" in m and "tiktok" in m:
         return ("\nTikTok не отдал содержимое страницы (защита от ботов). Попробуйте ещё раз "
                 "через минуту; при повторении выберите браузер с залогиненным TikTok в поле «Cookies».")
+    if "dzen" in m:
+        return ("\nДзен не отдал данные видео (защита от ботов или видео недоступно). "
+                "Откройте ссылку в браузере — видео должно проигрываться. Если Дзен требует вход, "
+                "выберите в поле «Cookies браузера» браузер, где вы залогинены в Яндекс, и повторите.")
     if "unavailable" in m or "404" in m:
         return "\nВидео недоступно: проверьте ссылку."
     if "ffmpeg" in m:
@@ -525,7 +538,7 @@ def run_gui(test_hook=None):
             root.rowconfigure(0, weight=1)
 
             # --- ссылка
-            ttk.Label(frm, text="Ссылка на видео (YouTube / VK / Rutube / Vimeo / OK / TikTok):").grid(
+            ttk.Label(frm, text="Ссылка на видео (YouTube / VK / Rutube / Vimeo / OK / TikTok / Дзен):").grid(
                 row=0, column=0, columnspan=3, sticky="w", **pad)
             self.url_var = tk.StringVar()
             self.url_entry = ttk.Entry(frm, textvariable=self.url_var)
@@ -683,7 +696,7 @@ def run_gui(test_hook=None):
                 if yt_dlp is None:
                     self.set_status("Ошибка: модуль yt-dlp не найден.")
                 return
-            url = self.url_var.get().strip()
+            url = _normalize_url(self.url_var.get().strip())
             if not url:
                 self.set_status("Сначала вставьте ссылку на видео.")
                 return
@@ -745,7 +758,7 @@ def run_gui(test_hook=None):
         def start_download(self):
             if self.busy:
                 return
-            url = self.url_var.get().strip()
+            url = _normalize_url(self.url_var.get().strip())
             folder = self.folder_var.get().strip()
             label = self.quality_var.get()
             if not url:
