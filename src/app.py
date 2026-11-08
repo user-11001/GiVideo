@@ -8,8 +8,10 @@ GUI на tkinter, движок загрузки — yt-dlp, склейка ви�
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 
 try:
@@ -548,6 +550,59 @@ def _unique_base(folder, base, ext=None):
     return candidate
 
 
+def _parse_timecode(s):
+    """'ЧЧ:ММ:СС', 'ММ:СС', 'СС' (доли секунды — через точку) → секунды или None."""
+    s = (s or "").strip().replace(",", ".")
+    if not s:
+        return None
+    parts = s.split(":")
+    if not 1 <= len(parts) <= 3:
+        return None
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError:
+        return None
+    if any(n < 0 for n in nums):
+        return None
+    while len(nums) < 3:
+        nums.insert(0, 0.0)
+    return nums[0] * 3600 + nums[1] * 60 + nums[2]
+
+
+def _fmt_tc_file(sec):
+    """Секунды → 'ЧЧ-ММ-СС' для имени файла (двоеточия в именах запрещены)."""
+    sec = max(0, int(round(sec)))
+    return f"{sec // 3600:02d}-{sec % 3600 // 60:02d}-{sec % 60:02d}"
+
+
+def _cut_fragment(ffmpeg, src, dst, start, end, exact=False):
+    """Вырезает фрагмент [start, end] (секунды; end=None — до конца) из src
+    в dst. exact=False — потоковое копирование без перекодирования (быстро,
+    без потери качества, границы округляются до ключевых кадров);
+    exact=True — точная подрезка с перекодированием (медленнее).
+    Возвращает True при успехе."""
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error",
+           "-ss", f"{max(0.0, start):.3f}", "-i", src]
+    if end is not None:
+        cmd += ["-t", f"{max(0.0, end - start):.3f}"]
+    if exact:
+        if dst.lower().endswith(".mp3"):
+            cmd += ["-c:a", "libmp3lame", "-b:a", "192k"]
+        elif dst.lower().endswith((".m4a", ".aac", ".ogg", ".opus", ".wav")):
+            cmd += ["-c:a", "aac", "-b:a", "192k"]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                    "-c:a", "aac", "-b:a", "192k"]
+    else:
+        cmd += ["-c", "copy"]
+    cmd += ["-avoid_negative_ts", "make_zero", "-y", dst]
+    try:
+        proc = subprocess.run(cmd, capture_output=True)
+    except Exception:
+        return False
+    return proc.returncode == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 0
+
+
 def detect_browsers():
     """Браузеры, чьи cookies можно использовать (по наличию папок профилей)."""
     la = os.environ.get("LOCALAPPDATA", "")
@@ -752,11 +807,12 @@ def run_gui(test_hook=None):
             self._dl_is_mp3 = False
             self._last_progress = None
             self._video_title = ""
+            self._video_duration = None
             self.style = ttk.Style(self.root)
             self._orig_theme = self.style.theme_use()
 
             root.title(APP_TITLE)
-            root.minsize(620, 500)
+            root.minsize(620, 530)
             icon = os.path.join(_bundled_dir(), "assets", "icon.ico")
             if os.path.isfile(icon):
                 try:
@@ -813,12 +869,26 @@ def run_gui(test_hook=None):
                                                variable=self.cover_var, state="disabled")
             self.cover_check.grid(row=0, column=3, padx=(16, 0))
 
+            # --- фрагмент (необязательно)
+            ttk.Label(frm, text="Фрагмент (необязательно, ЧЧ:ММ:СС):").grid(
+                row=7, column=0, sticky="w", **pad)
+            rowf = ttk.Frame(frm)
+            rowf.grid(row=7, column=1, columnspan=2, sticky="w", **pad)
+            ttk.Label(rowf, text="с").grid(row=0, column=0)
+            self.frag_start_var = tk.StringVar()
+            ttk.Entry(rowf, textvariable=self.frag_start_var, width=9).grid(row=0, column=1, padx=(2, 8))
+            ttk.Label(rowf, text="по").grid(row=0, column=2)
+            self.frag_end_var = tk.StringVar()
+            ttk.Entry(rowf, textvariable=self.frag_end_var, width=9).grid(row=0, column=3, padx=(2, 8))
+            self.frag_exact_var = tk.BooleanVar(value=False)
+            ttk.Checkbutton(rowf, text="точная подрезка", variable=self.frag_exact_var).grid(row=0, column=4)
+
             # --- cookies браузера (для видео, где YouTube требует проверку)
             ttk.Label(frm, text="Cookies браузера (если сайт требует вход или проверку «робот»):").grid(
-                row=7, column=0, sticky="w", **pad)
+                row=8, column=0, sticky="w", **pad)
             self.cookies_var = tk.StringVar(value="не использовать")
             self.cookies_cb = ttk.Combobox(frm, textvariable=self.cookies_var, state="readonly", width=30)
-            self.cookies_cb.grid(row=8, column=0, columnspan=3, sticky="ew", padx=12)
+            self.cookies_cb.grid(row=9, column=0, columnspan=3, sticky="ew", padx=12)
             browser_labels = {"edge": "Edge", "chrome": "Chrome", "firefox": "Firefox",
                               "yandex": "Яндекс Браузер", "brave": "Brave",
                               "vivaldi": "Vivaldi", "opera": "Opera"}
@@ -826,9 +896,9 @@ def run_gui(test_hook=None):
             self.cookies_cb.config(values=["не использовать"] + list(self.browser_map.keys()))
 
             # --- папка
-            ttk.Label(frm, text="Папка для сохранения:").grid(row=9, column=0, sticky="w", **pad)
+            ttk.Label(frm, text="Папка для сохранения:").grid(row=10, column=0, sticky="w", **pad)
             row5 = ttk.Frame(frm)
-            row5.grid(row=10, column=0, columnspan=3, sticky="ew", padx=12)
+            row5.grid(row=11, column=0, columnspan=3, sticky="ew", padx=12)
             row5.columnconfigure(0, weight=1)
             self.folder_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
             self.folder_entry = ttk.Entry(row5, textvariable=self.folder_var)
@@ -837,19 +907,19 @@ def run_gui(test_hook=None):
 
             # --- прогресс
             self.progress = ttk.Progressbar(frm, mode="determinate", maximum=1000)
-            self.progress.grid(row=11, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
+            self.progress.grid(row=12, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
             self.progress_label = tk.Label(frm, text="", anchor="w", fg="#555555")
-            self.progress_label.grid(row=12, column=0, columnspan=3, sticky="ew", padx=12)
+            self.progress_label.grid(row=13, column=0, columnspan=3, sticky="ew", padx=12)
 
             # --- статус
             self.status_var = tk.StringVar(value="Вставьте ссылку и нажмите «Найти видео».")
             self.status_label = tk.Label(frm, textvariable=self.status_var, anchor="w",
                                          justify="left", wraplength=580, fg="#333333")
-            self.status_label.grid(row=13, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
+            self.status_label.grid(row=14, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
 
             # --- кнопки
             row10 = ttk.Frame(frm)
-            row10.grid(row=14, column=0, columnspan=3, pady=(4, 0))
+            row10.grid(row=15, column=0, columnspan=3, pady=(4, 0))
             self.btn_download = ttk.Button(row10, text="Скачать", command=self.start_download, state="disabled")
             self.btn_download.grid(row=0, column=0, ipadx=20, padx=6)
             self.btn_cancel = ttk.Button(row10, text="Отмена", command=self.cancel, state="disabled")
@@ -859,7 +929,7 @@ def run_gui(test_hook=None):
 
             # --- тема
             theme_row = ttk.Frame(frm)
-            theme_row.grid(row=15, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
+            theme_row.grid(row=16, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
             ttk.Label(theme_row, text="Тёмная тема:").grid(row=0, column=0)
             self.dark_var = tk.BooleanVar(value=False)
             ttk.Checkbutton(theme_row, variable=self.dark_var,
@@ -1156,7 +1226,8 @@ def run_gui(test_hook=None):
             options = build_quality_options(info)
             title = info.get("title") or "без названия"
             dur = _fmt_duration(info.get("duration"))
-            self.ui(lambda: self._fetch_done(options, title, dur, was_playlist, clients))
+            duration = info.get("duration")
+            self.ui(lambda: self._fetch_done(options, title, dur, was_playlist, clients, duration))
 
         def _fetch_failed(self, msg):
             # сбрасываем варианты качества, чтобы «Скачать» не оставалась
@@ -1166,12 +1237,13 @@ def run_gui(test_hook=None):
             self.set_busy(False)
             self.set_status(f"Ошибка:{error_hint(msg)}\n{msg[:300]}")
 
-        def _fetch_done(self, options, title, dur, was_playlist, clients):
+        def _fetch_done(self, options, title, dur, was_playlist, clients, duration=None):
             # сначала заполняем варианты качества — set_busy(False) активирует
             # кнопку «Скачать», только если список непустой
             self.options = options
             self.current_clients = clients
             self._video_title = title or ""
+            self._video_duration = duration
             self.set_busy(False)
             labels = [o["label"] for o in options]
             self.quality_cb.config(values=labels,
@@ -1203,6 +1275,28 @@ def run_gui(test_hook=None):
             bitrate = self._mp3_bitrate() if mp3 else ""
             embed_cover = bool(self.cover_var.get()) if mp3 else False
             what = f"MP3 {bitrate} кбит/с" if mp3 else label
+            # фрагмент (необязательно): границы в секундах
+            frag = None
+            fs = self.frag_start_var.get().strip()
+            fe = self.frag_end_var.get().strip()
+            if fs or fe:
+                start = _parse_timecode(fs) if fs else 0.0
+                end = _parse_timecode(fe) if fe else None
+                if fs and start is None:
+                    self.set_status("Неверный формат времени начала. Примеры: 01:02:30 или 95.")
+                    return
+                if fe and end is None:
+                    self.set_status("Неверный формат времени конца. Примеры: 01:05:00 или 130.")
+                    return
+                dur = self._video_duration
+                if dur and start >= dur:
+                    self.set_status(f"Начало фрагмента за пределами ролика "
+                                    f"(длительность {_fmt_duration(dur)}).")
+                    return
+                if end is not None and start >= end:
+                    self.set_status("Начало фрагмента должно быть меньше конца.")
+                    return
+                frag = (start, end, bool(self.frag_exact_var.get()))
             # уникальное имя: не трогаем уже скачанные файлы — « (1)», « (2)»…
             ext = "mp3" if mp3 else (opt.get("container") or None)
             out_base = _unique_base(folder, _safe_filename(self._video_title), ext)
@@ -1214,7 +1308,7 @@ def run_gui(test_hook=None):
             self.set_status(f"Загрузка ({what})…")
             threading.Thread(target=self._worker_download,
                              args=(url, opt, folder, self._selected_browser(),
-                                   mp3, bitrate, embed_cover, out_base),
+                                   mp3, bitrate, embed_cover, out_base, frag),
                              daemon=True).start()
 
         def _hook(self, d):
@@ -1238,13 +1332,22 @@ def run_gui(test_hook=None):
                 self.set_status("Склейка видео и звука через ffmpeg (без потери качества)…")
 
         def _worker_download(self, url, opt, folder, cookies, mp3=False, bitrate="",
-                             embed_cover=False, out_base=""):
+                             embed_cover=False, out_base="", frag=None):
             def pp_hook(d):
                 if d.get("status") == "started" and d.get("postprocessor") == "Merger":
                     self.ui(self._merge_phase)
 
             def warn_cb(text):
                 self.ui(lambda: self.set_status(text))
+
+            # фрагмент: полный ролик качаем во временную папку, вырезаем
+            # и удаляем её — в папке пользователя останется только фрагмент
+            temp_dir = None
+            out_dir = folder
+            if frag:
+                temp_dir = tempfile.mkdtemp(prefix="givideo_frag_")
+                out_dir = temp_dir
+                out_base = "video"
 
             base_opts = {
                 "quiet": True,
@@ -1253,7 +1356,7 @@ def run_gui(test_hook=None):
                 "noplaylist": True,
                 "playlist_items": "1",
                 "format": opt["fmt"],
-                "outtmpl": {"default": os.path.join(folder, (out_base or "%(title)s") + ".%(ext)s")},
+                "outtmpl": {"default": os.path.join(out_dir, (out_base or "%(title)s") + ".%(ext)s")},
                 "ffmpeg_location": find_ffmpeg(),
                 "retries": 5,
                 "fragment_retries": 5,
@@ -1282,6 +1385,33 @@ def run_gui(test_hook=None):
                                          warn=warn_cb)
                 req = (info.get("requested_downloads") or [{}])[0]
                 path = req.get("filepath") or req.get("filename") or ""
+                if frag and path and os.path.isfile(path):
+                    start, end, exact = frag
+                    self.ui(lambda: self.set_status("Вырезаю фрагмент (ffmpeg)…"))
+                    ext = os.path.splitext(path)[1] or ".mp4"
+                    base = _safe_filename(self._video_title)
+                    if start and end:
+                        tag = f"фрагмент {_fmt_tc_file(start)}-{_fmt_tc_file(end)}"
+                    elif start:
+                        tag = f"фрагмент с {_fmt_tc_file(start)}"
+                    else:
+                        tag = f"фрагмент по {_fmt_tc_file(end or 0)}"
+                    dst = os.path.join(folder, _unique_base(folder, f"{base} ({tag})", ext) + ext)
+                    if _cut_fragment(find_ffmpeg(), path, dst, start or 0.0, end, exact):
+                        path = dst
+                        self.ui(lambda: self._download_done(path))
+                    else:
+                        # фолбэк: сохраняем полный ролик, чтобы работа не пропала
+                        full = os.path.join(folder, _unique_base(folder, base, ext) + ext)
+                        try:
+                            shutil.move(path, full)
+                            path = full
+                        except Exception:
+                            pass
+                        self.ui(lambda: self._download_failed(
+                            "Не удалось вырезать фрагмент (ffmpeg). "
+                            "Сохранён полный ролик:\n" + path))
+                    return
                 self.ui(lambda: self._download_done(path))
             except yt_dlp.utils.DownloadCancelled:
                 self.ui(self._download_cancelled)
@@ -1290,6 +1420,9 @@ def run_gui(test_hook=None):
                 self.ui(lambda: self._download_failed(msg))
             except Exception:
                 self.ui(lambda: self._download_failed(traceback.format_exc(limit=3)))
+            finally:
+                if temp_dir:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
 
         def _download_done(self, path):
             self.set_busy(False)

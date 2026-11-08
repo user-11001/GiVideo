@@ -22,6 +22,8 @@ os.makedirs(tmp, exist_ok=True)
 vpath = os.path.join(tmp, "v.mp4")
 apath = os.path.join(tmp, "a.m4a")
 outpath = os.path.join(tmp, "merged.mp4")
+if os.path.exists(outpath):  # постпроцессор не перезаписывает готовый файл
+    os.remove(outpath)
 
 for src, args in [
     (vpath, ["-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=15",
