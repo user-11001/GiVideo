@@ -195,6 +195,7 @@ def _fmt_duration(sec):
 CODEC_LABELS = [
     ("av01", "AV1"),
     ("avc", "H.264"),
+    ("h265", "H.265"),
     ("hvc", "H.265"),
     ("hev", "H.265"),
     ("vp9", "VP9"),
