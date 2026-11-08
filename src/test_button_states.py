@@ -37,7 +37,7 @@ def hook(root, a):
 
     # 2) успешная «Найти видео» — «Скачать» активна
     a.url_var.set("https://rutube.ru/video/xxx/")
-    a._fetch_done(OPTIONS, "Тест", "1:00", False, None)
+    a._fetch_done(OPTIONS, "Тест", "1:00", None, None)
     if st(a.btn_download) != "normal":
         failures.append(f"после поиска: Скачать={st(a.btn_download)} (ГЛАВНЫЙ БАГ)")
     if st(a.btn_cancel) != "disabled":
@@ -95,7 +95,7 @@ def hook(root, a):
         failures.append(f"после ошибки поиска: Продолжить={st(a.btn_continue)}")
 
     # 5б) ошибка ЗАГРУЗКИ — «Продолжить» активна (докачка с .part)
-    a._fetch_done(OPTIONS, "Тест", "1:00", False, None)
+    a._fetch_done(OPTIONS, "Тест", "1:00", None, None)
     a.set_busy(True)
     a._download_failed("network error")
     if st(a.btn_continue) != "normal":

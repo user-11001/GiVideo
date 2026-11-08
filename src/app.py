@@ -389,6 +389,29 @@ def build_quality_options(info):
     return options
 
 
+def _generic_quality_options(info):
+    """Универсальные варианты качества для плейлистов: без конкретных
+    format_id первого видео — селекторы по высоте подходят любому видео.
+
+    «Лучшее доступное» уже универсален; добавляем «До Hp» по высотам,
+    найденным у первого видео (образец — высотный фолбэк строки
+    bestvideo[height<=h]+bestaudio/best[height<=h])."""
+    heights = sorted({h for h in (_parse_height(f) for _, f in _video_formats(info)) if h},
+                     reverse=True)
+    options = [{"label": "Лучшее доступное",
+                "fmt": "bestvideo+bestaudio/best",
+                "height": None,
+                "container": None}]
+    for h in heights:
+        options.append({
+            "label": f"До {h}p",
+            "fmt": f"bestvideo[height<={h}]+bestaudio/best[height<={h}]",
+            "height": h,
+            "container": None,
+        })
+    return options
+
+
 # Клиенты YouTube, которыми yt-dlp пробует обойти проверку «вы не робот»
 # (перебираются по очереди, если стандартный запрос её получил).
 CLIENT_FALLBACK = (("tv",), ("android_vr",), ("web_embedded",))
@@ -715,27 +738,65 @@ def run_ydl(url, base_opts, download, clients_hint=None, cookies_browser=None, w
 
 
 def fetch_info(url, cookies_browser=None, warn=None):
-    info, clients = run_ydl(
-        url,
-        {
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "socket_timeout": 30,
-            "skip_download": True,
-        },
-        download=False,
-        cookies_browser=cookies_browser,
-        warn=warn,
-    )
-    was_playlist = False
-    if info.get("_type") == "playlist" or "entries" in info:
-        was_playlist = True
-        entries = [e for e in (info.get("entries") or []) if e]
+    """Полная информация о видео или плейлисте.
+
+    Возвращает (info, clients, playlist), где playlist — None для
+    одиночного видео, иначе {"title": …, "entries": [{"url", "title",
+    "id"}, …]} — плоский список видео плейлиста (быстрая экстракция)."""
+    fast_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+    }
+
+    def _collect_playlist(pl):
+        entries = []
+        for e in (pl.get("entries") or []):
+            if not e:
+                continue
+            u = e.get("url") or e.get("webpage_url") or ""
+            if not u and e.get("id"):
+                u = f"https://www.youtube.com/watch?v={e['id']}"
+            entries.append({"url": u, "title": e.get("title") or e.get("id") or "видео",
+                            "id": e.get("id") or ""})
         if not entries:
             raise yt_dlp.utils.YoutubeDLError("Плейлист пуст или недоступен")
-        info = entries[0]
-    return info, was_playlist, clients
+        return {"title": pl.get("title") or "Плейлист", "entries": entries}
+
+    # 1) быстрая плоская проба: распознаёт плейлист за 1–3 запроса,
+    #    не разворачивая каждое видео; одиночное видео приходит сразу
+    #    с полной информацией
+    flat, clients = run_ydl(
+        url, fast_opts, download=False, cookies_browser=cookies_browser, warn=warn)
+
+    if flat.get("_type") == "playlist" or "entries" in flat:
+        playlist = _collect_playlist(flat)
+        first_url = playlist["entries"][0]["url"]
+        info, clients = run_ydl(
+            first_url,
+            {
+                "quiet": True, "no_warnings": True, "noplaylist": True,
+                "socket_timeout": 30, "skip_download": True,
+            },
+            download=False, cookies_browser=cookies_browser, warn=warn)
+        return info, clients, playlist
+
+    # 2) одиночное видео; для YouTube-ссылок с list= проверяем наличие
+    #    плейлиста (один дополнительный запрос)
+    m = re.search(r"[?&]list=([A-Za-z0-9_-]+)", url)
+    if m and "youtube.com" in url.lower():
+        try:
+            pl = run_ydl(
+                f"https://www.youtube.com/playlist?list={m.group(1)}",
+                fast_opts, download=False, cookies_browser=cookies_browser, warn=warn)
+            if pl.get("_type") == "playlist" or "entries" in pl:
+                playlist = _collect_playlist(pl)
+                return flat, clients, playlist
+        except Exception:
+            pass
+    return flat, clients, None
 
 
 def error_hint(msg):
@@ -810,11 +871,12 @@ def run_gui(test_hook=None):
             self._video_title = ""
             self._video_duration = None
             self._can_continue = False
+            self.playlist = None
             self.style = ttk.Style(self.root)
             self._orig_theme = self.style.theme_use()
 
             root.title(APP_TITLE)
-            root.minsize(620, 530)
+            root.minsize(620, 560)
             icon = os.path.join(_bundled_dir(), "assets", "icon.ico")
             if os.path.isfile(icon):
                 try:
@@ -851,10 +913,17 @@ def run_gui(test_hook=None):
             self.quality_cb = ttk.Combobox(frm, textvariable=self.quality_var, state="disabled", width=45)
             self.quality_cb.grid(row=4, column=0, columnspan=3, sticky="ew", padx=12)
 
+            # --- плейлист (активен, когда найден плейлист)
+            self.playlist_var = tk.BooleanVar(value=False)
+            self.playlist_check = ttk.Checkbutton(frm, text="Скачать весь плейлист",
+                                                  variable=self.playlist_var, state="disabled",
+                                                  command=self._playlist_toggled)
+            self.playlist_check.grid(row=5, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
+
             # --- тип загрузки (видео или MP3)
-            ttk.Label(frm, text="Тип загрузки:").grid(row=5, column=0, sticky="w", **pad)
+            ttk.Label(frm, text="Тип загрузки:").grid(row=6, column=0, sticky="w", **pad)
             row6 = ttk.Frame(frm)
-            row6.grid(row=6, column=0, columnspan=3, sticky="ew", padx=12)
+            row6.grid(row=7, column=0, columnspan=3, sticky="ew", padx=12)
             self.mode_var = tk.StringVar(value="Видео (как есть)")
             self.mode_cb = ttk.Combobox(row6, textvariable=self.mode_var, state="readonly", width=20,
                                         values=["Видео (как есть)", "Только звук (MP3)"])
@@ -873,24 +942,28 @@ def run_gui(test_hook=None):
 
             # --- фрагмент (необязательно)
             ttk.Label(frm, text="Фрагмент (необязательно, ЧЧ:ММ:СС):").grid(
-                row=7, column=0, sticky="w", **pad)
+                row=8, column=0, sticky="w", **pad)
             rowf = ttk.Frame(frm)
-            rowf.grid(row=7, column=1, columnspan=2, sticky="w", **pad)
+            rowf.grid(row=8, column=1, columnspan=2, sticky="w", **pad)
             ttk.Label(rowf, text="с").grid(row=0, column=0)
             self.frag_start_var = tk.StringVar()
-            ttk.Entry(rowf, textvariable=self.frag_start_var, width=9).grid(row=0, column=1, padx=(2, 8))
+            self.frag_start_entry = ttk.Entry(rowf, textvariable=self.frag_start_var, width=9)
+            self.frag_start_entry.grid(row=0, column=1, padx=(2, 8))
             ttk.Label(rowf, text="по").grid(row=0, column=2)
             self.frag_end_var = tk.StringVar()
-            ttk.Entry(rowf, textvariable=self.frag_end_var, width=9).grid(row=0, column=3, padx=(2, 8))
+            self.frag_end_entry = ttk.Entry(rowf, textvariable=self.frag_end_var, width=9)
+            self.frag_end_entry.grid(row=0, column=3, padx=(2, 8))
             self.frag_exact_var = tk.BooleanVar(value=False)
-            ttk.Checkbutton(rowf, text="точная подрезка", variable=self.frag_exact_var).grid(row=0, column=4)
+            self.frag_exact_cb = ttk.Checkbutton(rowf, text="точная подрезка",
+                                                 variable=self.frag_exact_var)
+            self.frag_exact_cb.grid(row=0, column=4)
 
             # --- cookies браузера (для видео, где YouTube требует проверку)
             ttk.Label(frm, text="Cookies браузера (если сайт требует вход или проверку «робот»):").grid(
-                row=8, column=0, sticky="w", **pad)
+                row=9, column=0, sticky="w", **pad)
             self.cookies_var = tk.StringVar(value="не использовать")
             self.cookies_cb = ttk.Combobox(frm, textvariable=self.cookies_var, state="readonly", width=30)
-            self.cookies_cb.grid(row=9, column=0, columnspan=3, sticky="ew", padx=12)
+            self.cookies_cb.grid(row=10, column=0, columnspan=3, sticky="ew", padx=12)
             browser_labels = {"edge": "Edge", "chrome": "Chrome", "firefox": "Firefox",
                               "yandex": "Яндекс Браузер", "brave": "Brave",
                               "vivaldi": "Vivaldi", "opera": "Opera"}
@@ -898,9 +971,9 @@ def run_gui(test_hook=None):
             self.cookies_cb.config(values=["не использовать"] + list(self.browser_map.keys()))
 
             # --- папка
-            ttk.Label(frm, text="Папка для сохранения:").grid(row=10, column=0, sticky="w", **pad)
+            ttk.Label(frm, text="Папка для сохранения:").grid(row=11, column=0, sticky="w", **pad)
             row5 = ttk.Frame(frm)
-            row5.grid(row=11, column=0, columnspan=3, sticky="ew", padx=12)
+            row5.grid(row=12, column=0, columnspan=3, sticky="ew", padx=12)
             row5.columnconfigure(0, weight=1)
             self.folder_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
             self.folder_entry = ttk.Entry(row5, textvariable=self.folder_var)
@@ -909,19 +982,19 @@ def run_gui(test_hook=None):
 
             # --- прогресс
             self.progress = ttk.Progressbar(frm, mode="determinate", maximum=1000)
-            self.progress.grid(row=12, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
+            self.progress.grid(row=13, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
             self.progress_label = tk.Label(frm, text="", anchor="w", fg="#555555")
-            self.progress_label.grid(row=13, column=0, columnspan=3, sticky="ew", padx=12)
+            self.progress_label.grid(row=14, column=0, columnspan=3, sticky="ew", padx=12)
 
             # --- статус
             self.status_var = tk.StringVar(value="Вставьте ссылку и нажмите «Найти видео».")
             self.status_label = tk.Label(frm, textvariable=self.status_var, anchor="w",
                                          justify="left", wraplength=580, fg="#333333")
-            self.status_label.grid(row=14, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
+            self.status_label.grid(row=15, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
 
             # --- кнопки
             row10 = ttk.Frame(frm)
-            row10.grid(row=15, column=0, columnspan=3, pady=(4, 0))
+            row10.grid(row=16, column=0, columnspan=3, pady=(4, 0))
             self.btn_download = ttk.Button(row10, text="Скачать", command=self.start_download, state="disabled")
             self.btn_download.grid(row=0, column=0, ipadx=20, padx=6)
             self.btn_cancel = ttk.Button(row10, text="Отмена", command=self.cancel, state="disabled")
@@ -934,7 +1007,7 @@ def run_gui(test_hook=None):
 
             # --- тема
             theme_row = ttk.Frame(frm)
-            theme_row.grid(row=16, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
+            theme_row.grid(row=17, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
             ttk.Label(theme_row, text="Тёмная тема:").grid(row=0, column=0)
             self.dark_var = tk.BooleanVar(value=False)
             ttk.Checkbutton(theme_row, variable=self.dark_var,
@@ -1067,6 +1140,15 @@ def run_gui(test_hook=None):
         def clear_url(self):
             self.url_var.set("")
             self.url_entry.focus_set()
+
+        def _playlist_toggled(self):
+            """Галочка «Скачать весь плейлист»: при включении гасим поля
+            фрагмента — он применяется только к одиночному видео."""
+            pl = bool(self.playlist and self.playlist_var.get())
+            st = "disabled" if pl else "normal"
+            self.frag_start_entry.config(state=st)
+            self.frag_end_entry.config(state=st)
+            self.frag_exact_cb.config(state=st)
 
         def continue_download(self):
             """«Продолжить» после ошибки/отмены: повторный запуск загрузки —
@@ -1226,7 +1308,7 @@ def run_gui(test_hook=None):
                 self.ui(lambda: self.set_status(text))
 
             try:
-                info, was_playlist, clients = fetch_info(url, cookies_browser=cookies, warn=warn_cb)
+                info, clients, playlist = fetch_info(url, cookies_browser=cookies, warn=warn_cb)
             except yt_dlp.utils.YoutubeDLError as e:
                 msg = str(e)
                 self.ui(lambda: self._fetch_failed(msg))
@@ -1234,11 +1316,14 @@ def run_gui(test_hook=None):
             except Exception:
                 self.ui(lambda: self._fetch_failed(traceback.format_exc(limit=3)))
                 return
-            options = build_quality_options(info)
+            if playlist:
+                options = _generic_quality_options(info)
+            else:
+                options = build_quality_options(info)
             title = info.get("title") or "без названия"
             dur = _fmt_duration(info.get("duration"))
             duration = info.get("duration")
-            self.ui(lambda: self._fetch_done(options, title, dur, was_playlist, clients, duration))
+            self.ui(lambda: self._fetch_done(options, title, dur, clients, duration, playlist))
 
         def _fetch_failed(self, msg):
             # сбрасываем варианты качества, чтобы «Скачать» не оставалась
@@ -1246,25 +1331,45 @@ def run_gui(test_hook=None):
             self.options = []
             self.current_clients = None
             self._can_continue = False
+            self.playlist = None
+            self.playlist_check.config(state="disabled", text="Скачать весь плейлист")
+            self.playlist_var.set(False)
             self.set_busy(False)
             self.set_status(f"Ошибка:{error_hint(msg)}\n{msg[:300]}")
 
-        def _fetch_done(self, options, title, dur, was_playlist, clients, duration=None):
+        def _fetch_done(self, options, title, dur, clients, duration=None, playlist=None):
             # сначала заполняем варианты качества — set_busy(False) активирует
             # кнопку «Скачать», только если список непустой
             self.options = options
             self.current_clients = clients
             self._video_title = title or ""
             self._video_duration = duration
+            self.playlist = playlist
             self.set_busy(False)
             labels = [o["label"] for o in options]
             self.quality_cb.config(values=labels,
                                    state="disabled" if self._is_mp3_mode() else "readonly")
             self.quality_var.set(labels[0])
-            prefix = "Это плейлист — будет скачано первое видео. " if was_playlist else ""
+            if playlist:
+                n = len(playlist["entries"])
+                self.playlist_check.config(state="normal",
+                                           text=f"Скачать весь плейлист ({n} видео)")
+                self.playlist_var.set(False)
+                self._playlist_toggled()
+                prefix = f"Найден плейлист «{playlist['title']}»: {n} видео. "
+            else:
+                self.playlist_check.config(state="disabled", text="Скачать весь плейлист")
+                self.playlist_var.set(False)
+                self._playlist_toggled()
+                prefix = "Найдено: "
             via = f" (использован клиент YouTube: {clients[0]})" if clients else ""
-            self.set_status(f"{prefix}Найдено: «{title}»" + (f" (длительность {dur})" if dur else "") +
-                            f".{via} Выберите качество и нажмите «Скачать».")
+            if playlist:
+                self.set_status(f"{prefix}Выберите качество, при желании отметьте"
+                                f" «Скачать весь плейлист» и нажмите «Скачать».{via}")
+            else:
+                self.set_status(f"{prefix}«{title}»" +
+                                (f" (длительность {dur})" if dur else "") +
+                                f".{via} Выберите качество и нажмите «Скачать».")
 
         def cancel(self):
             self.cancel_flag = True
@@ -1281,6 +1386,28 @@ def run_gui(test_hook=None):
                 return
             if not os.path.isdir(folder):
                 self.set_status("Папка для сохранения не существует — выберите другую.")
+                return
+            # --- весь плейлист
+            if self.playlist and self.playlist_var.get():
+                if self.frag_start_var.get().strip() or self.frag_end_var.get().strip():
+                    self.set_status("Фрагмент применяется только к одному видео — "
+                                    "снимите «Скачать весь плейлист».")
+                    return
+                opt = next((o for o in self.options if o["label"] == label), self.options[0])
+                mp3 = self._is_mp3_mode()
+                bitrate = self._mp3_bitrate() if mp3 else ""
+                n = len(self.playlist["entries"])
+                self.cancel_flag = False
+                self._dl_is_mp3 = mp3
+                self._can_continue = False
+                self.set_busy(True)
+                self.progress_reset()
+                self.btn_open.config(state="disabled")
+                self.set_status(f"Загрузка плейлиста ({n} видео, {label})…")
+                threading.Thread(target=self._worker_playlist,
+                                 args=(self.playlist, opt, folder,
+                                       self._selected_browser(), mp3, bitrate),
+                                 daemon=True).start()
                 return
             opt = next((o for o in self.options if o["label"] == label), self.options[0])
             mp3 = self._is_mp3_mode()
@@ -1440,6 +1567,99 @@ def run_gui(test_hook=None):
             finally:
                 if temp_dir:
                     shutil.rmtree(temp_dir, ignore_errors=True)
+
+        def _worker_playlist(self, playlist, opt, folder, cookies, mp3=False, bitrate=""):
+            """Скачивает все видео плейлиста: по одному через run_ydl,
+            с докачкой, пропуском готовых и отчётом по ошибкам."""
+            def warn_cb(text):
+                self.ui(lambda: self.set_status(text))
+
+            entries = playlist["entries"]
+            total = len(entries)
+            pl_dir = os.path.join(folder, _safe_filename(playlist["title"]))
+            try:
+                os.makedirs(pl_dir, exist_ok=True)
+            except Exception as e:
+                self.ui(lambda: self._download_failed(
+                    f"Не удалось создать подпапку плейлиста: {e}"))
+                return
+
+            base_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "noprogress": True,
+                "format": opt["fmt"],
+                "ffmpeg_location": find_ffmpeg(),
+                # как в одиночной загрузке: сон/обрыв переживаются автоматически
+                "retries": 10,
+                "fragment_retries": 10,
+                "retry_sleep_functions": {"http": 5.0, "fragment": 5.0},
+                "socket_timeout": 30,
+                "concurrent_fragment_downloads": 4,
+                "progress_hooks": [self._hook],
+            }
+            if mp3:
+                base_opts["format"] = "bestaudio[format_id*=high]/bestaudio/best"
+                base_opts["postprocessors"] = [
+                    {"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                     "preferredquality": bitrate}]
+
+            ok = err = skip = 0
+            errors = []
+
+            def done(ok_n, err_n, skip_n, cancelled=False):
+                self._can_continue = err_n > 0 or cancelled
+                self.set_busy(False)
+                self.btn_open.config(state="normal")
+                parts = [f"Скачано {ok_n} из {total}"]
+                if skip_n:
+                    parts.append(f"уже были: {skip_n}")
+                if err_n:
+                    parts.append(f"с ошибками: {err_n}")
+                head = "Отменено: " if cancelled else "Готово: "
+                tail = ("\n" + "\n".join(errors[:3])) if errors else ""
+                self.set_status(head + ", ".join(parts) + "." + tail)
+
+            for idx, ent in enumerate(entries, 1):
+                if self.cancel_flag:
+                    self.ui(lambda o=ok, e=err, s=skip: done(o, e, s, cancelled=True))
+                    return
+                url_e = ent.get("url") or ""
+                title_e = ent.get("title") or f"видео {idx}"
+                if not url_e:
+                    err += 1
+                    errors.append(f"{idx}. {title_e}: нет ссылки")
+                    continue
+                base = _safe_filename(f"{idx:02d} - {title_e}")
+                # докачка: готовый файл (не .part) уже есть — пропуск
+                exists = any(f.lower().startswith((base + ".").lower())
+                             and not f.lower().endswith(".part")
+                             for f in os.listdir(pl_dir))
+                if exists:
+                    skip += 1
+                    self.ui(lambda i=idx, t=title_e, c=skip, n=total:
+                            self.set_status(f"[{i}/{n}] уже скачано: {t}"))
+                    continue
+                self.ui(lambda i=idx, t=title_e, n=total:
+                        self.set_status(f"Скачиваю {i}/{n}: {t}"))
+                self.ui(self.progress_reset)
+                opts = dict(base_opts)
+                opts["outtmpl"] = {"default": os.path.join(pl_dir, base + ".%(ext)s")}
+                try:
+                    run_ydl(url_e, opts, download=True,
+                            clients_hint=self.current_clients,
+                            cookies_browser=cookies, warn=warn_cb)
+                    ok += 1
+                except yt_dlp.utils.DownloadCancelled:
+                    self.ui(lambda o=ok, e=err, s=skip: done(o, e, s, cancelled=True))
+                    return
+                except yt_dlp.utils.YoutubeDLError as e:
+                    err += 1
+                    errors.append(f"{idx}. {title_e}: {str(e)[:120]}")
+                except Exception as e:
+                    err += 1
+                    errors.append(f"{idx}. {title_e}: {type(e).__name__}")
+            self.ui(lambda o=ok, e=err, s=skip: done(o, e, s))
 
         def _download_done(self, path):
             self._can_continue = False
