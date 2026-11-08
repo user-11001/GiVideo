@@ -809,6 +809,7 @@ def run_gui(test_hook=None):
             self._last_progress = None
             self._video_title = ""
             self._video_duration = None
+            self._can_continue = False
             self.style = ttk.Style(self.root)
             self._orig_theme = self.style.theme_use()
 
@@ -927,6 +928,9 @@ def run_gui(test_hook=None):
             self.btn_cancel.grid(row=0, column=1, padx=6)
             self.btn_open = ttk.Button(row10, text="Открыть папку", command=self.open_folder, state="disabled")
             self.btn_open.grid(row=0, column=2, padx=6)
+            self.btn_continue = ttk.Button(row10, text="Продолжить", command=self.continue_download,
+                                           state="disabled")
+            self.btn_continue.grid(row=0, column=3, padx=(6, 0))
 
             # --- тема
             theme_row = ttk.Frame(frm)
@@ -966,6 +970,7 @@ def run_gui(test_hook=None):
             self.btn_clear.config(state=state_fetch)
             self.url_entry.config(state=state_fetch)
             self.btn_download.config(state="normal" if (not busy and self.options) else "disabled")
+            self.btn_continue.config(state="normal" if (not busy and self._can_continue) else "disabled")
             self.btn_cancel.config(state="normal" if busy else "disabled")
             if not busy:
                 self.progress.stop()
@@ -1062,6 +1067,11 @@ def run_gui(test_hook=None):
         def clear_url(self):
             self.url_var.set("")
             self.url_entry.focus_set()
+
+        def continue_download(self):
+            """«Продолжить» после ошибки/отмены: повторный запуск загрузки —
+            yt-dlp докачает с места остановки (.part сохраняется)."""
+            self.start_download()
 
         def _autofill_from_clipboard(self):
             """При открытии программы: если в буфере обмена уже ссылка —
@@ -1235,6 +1245,7 @@ def run_gui(test_hook=None):
             # активной для новой ссылки со старыми форматами
             self.options = []
             self.current_clients = None
+            self._can_continue = False
             self.set_busy(False)
             self.set_status(f"Ошибка:{error_hint(msg)}\n{msg[:300]}")
 
@@ -1303,6 +1314,7 @@ def run_gui(test_hook=None):
             out_base = _unique_base(folder, _safe_filename(self._video_title), ext)
             self.cancel_flag = False
             self._dl_is_mp3 = mp3
+            self._can_continue = False
             self.set_busy(True)
             self.progress_reset()
             self.btn_open.config(state="disabled")
@@ -1359,8 +1371,12 @@ def run_gui(test_hook=None):
                 "format": opt["fmt"],
                 "outtmpl": {"default": os.path.join(out_dir, (out_base or "%(title)s") + ".%(ext)s")},
                 "ffmpeg_location": find_ffmpeg(),
-                "retries": 5,
-                "fragment_retries": 5,
+                # 10 повторов с паузой 5 с: кратковременный сон компьютера
+                # или переподключение Wi-Fi переживаются автоматически
+                # (докачка с места остановки по HTTP Range)
+                "retries": 10,
+                "fragment_retries": 10,
+                "retry_sleep_functions": {"http": 5.0, "fragment": 5.0},
                 "socket_timeout": 30,
                 "concurrent_fragment_downloads": 4,
                 # проверять выбранные форматы перед скачиванием: если поток
@@ -1426,6 +1442,7 @@ def run_gui(test_hook=None):
                     shutil.rmtree(temp_dir, ignore_errors=True)
 
         def _download_done(self, path):
+            self._can_continue = False
             self.set_busy(False)
             # оставляем финальную строку прогресса «100/100 % · размер / размер»
             if self._last_progress:
@@ -1439,12 +1456,17 @@ def run_gui(test_hook=None):
                 self.set_status("Готово!")
 
         def _download_cancelled(self):
+            # .part сохранён — «Продолжить» докачает с места остановки
+            self._can_continue = True
             self.set_busy(False)
-            self.set_status("Загрузка отменена.")
+            self.set_status("Загрузка отменена. Нажмите «Продолжить», чтобы докачать.")
 
         def _download_failed(self, msg):
+            # частичная загрузка в .part сохранена — можно докачать
+            self._can_continue = True
             self.set_busy(False)
-            self.set_status(f"Ошибка:{error_hint(msg)}\n{msg[:300]}")
+            self.set_status(f"Ошибка:{error_hint(msg)}\n{msg[:300]}\n"
+                            f"Частично скачанное сохранено — нажмите «Продолжить».")
             messagebox.showerror(APP_TITLE, msg[:1200] + error_hint(msg), parent=self.root)
 
     root = tk.Tk()

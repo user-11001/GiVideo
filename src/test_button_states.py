@@ -4,8 +4,13 @@
 
 import os
 import sys
+import tkinter.messagebox
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# тест вызывает _download_failed — глушим модальные диалоги,
+# иначе showerror блокирует прогон, ожидая клика
+tkinter.messagebox.showerror = lambda *a, **k: None
 
 import app  # noqa: E402
 
@@ -27,6 +32,8 @@ def hook(root, a):
         failures.append(f"старт: Отмена={st(a.btn_cancel)}")
     if st(a.btn_clear) != "normal":
         failures.append(f"старт: Очистить={st(a.btn_clear)}")
+    if st(a.btn_continue) != "disabled":
+        failures.append(f"старт: Продолжить={st(a.btn_continue)}")
 
     # 2) успешная «Найти видео» — «Скачать» активна
     a.url_var.set("https://rutube.ru/video/xxx/")
@@ -84,6 +91,20 @@ def hook(root, a):
         failures.append(f"после ошибки: Скачать={st(a.btn_download)}")
     if st(a.btn_fetch) != "normal":
         failures.append(f"после ошибки: Найти={st(a.btn_fetch)}")
+    if st(a.btn_continue) != "disabled":
+        failures.append(f"после ошибки поиска: Продолжить={st(a.btn_continue)}")
+
+    # 5б) ошибка ЗАГРУЗКИ — «Продолжить» активна (докачка с .part)
+    a._fetch_done(OPTIONS, "Тест", "1:00", False, None)
+    a.set_busy(True)
+    a._download_failed("network error")
+    if st(a.btn_continue) != "normal":
+        failures.append(f"после ошибки загрузки: Продолжить={st(a.btn_continue)} (ГЛАВНАЯ ПРОВЕРКА)")
+    if "Продолжить" not in a.status_var.get():
+        failures.append(f"после ошибки загрузки: нет подсказки в статусе: {a.status_var.get()!r}")
+    a._download_cancelled()
+    if st(a.btn_continue) != "normal":
+        failures.append(f"после отмены: Продолжить={st(a.btn_continue)}")
 
     # 6) Ctrl+V по keycode — работает на любой раскладке
     root.clipboard_clear()
