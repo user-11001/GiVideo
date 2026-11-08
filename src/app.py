@@ -9,10 +9,14 @@ import json
 import os
 import re
 import shutil
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+import urllib.parse
 
 try:
     import yt_dlp
@@ -782,7 +786,28 @@ def run_ydl(url, base_opts, download, clients_hint=None, cookies_browser=None, w
     raise bot_err or first_err
 
 
-def fetch_info(url, cookies_browser=None, warn=None):
+def _build_proxy_url(enabled, ip, port, login, password):
+    """Собирает адрес SOCKS5-прокси из полей настроек.
+
+    Возвращает (url | None, текст ошибки | None):
+    enabled=False или пустые поля → (None, None) — прокси не используется."""
+    if not enabled:
+        return None, None
+    ip = (ip or "").strip()
+    port = (port or "").strip()
+    login = (login or "").strip()
+    if not ip:
+        return None, "Укажите IP-адрес прокси."
+    if not port.isdigit() or not (1 <= int(port) <= 65535):
+        return None, "Неверный порт прокси (число 1–65535)."
+    auth = ""
+    if login:
+        auth = (urllib.parse.quote(login, safe="") + ":" +
+                urllib.parse.quote((password or "").strip(), safe="") + "@")
+    return f"socks5://{auth}{ip}:{port}", None
+
+
+def fetch_info(url, cookies_browser=None, warn=None, proxy=None):
     """Полная информация о видео или плейлисте.
 
     Возвращает (info, clients, playlist), где playlist — None для
@@ -795,6 +820,8 @@ def fetch_info(url, cookies_browser=None, warn=None):
         "skip_download": True,
         "extract_flat": "in_playlist",
     }
+    if proxy:
+        fast_opts["proxy"] = proxy
 
     def _collect_playlist(pl):
         entries = []
@@ -819,13 +846,15 @@ def fetch_info(url, cookies_browser=None, warn=None):
     if flat.get("_type") == "playlist" or "entries" in flat:
         playlist = _collect_playlist(flat)
         first_url = playlist["entries"][0]["url"]
+        full_opts = {
+            "quiet": True, "no_warnings": True, "noplaylist": True,
+            "socket_timeout": 30, "skip_download": True,
+        }
+        if proxy:
+            full_opts["proxy"] = proxy
         info, clients = run_ydl(
-            first_url,
-            {
-                "quiet": True, "no_warnings": True, "noplaylist": True,
-                "socket_timeout": 30, "skip_download": True,
-            },
-            download=False, cookies_browser=cookies_browser, warn=warn)
+            first_url, full_opts, download=False,
+            cookies_browser=cookies_browser, warn=warn)
         return info, clients, playlist
 
     # 2) одиночное видео; для YouTube-ссылок с list= проверяем наличие
@@ -918,11 +947,18 @@ def run_gui(test_hook=None):
             self._can_continue = False
             self.playlist = None
             self._last_pl_dir = None
+            self._pass_visible = False
+            self._dark_on = False
+            self.proxy_enabled_var = tk.BooleanVar(value=False)
+            self.proxy_ip_var = tk.StringVar()
+            self.proxy_port_var = tk.StringVar()
+            self.proxy_login_var = tk.StringVar()
+            self.proxy_pass_var = tk.StringVar()
             self.style = ttk.Style(self.root)
             self._orig_theme = self.style.theme_use()
 
             root.title(APP_TITLE)
-            root.minsize(620, 560)
+            root.minsize(620, 590)
             icon = os.path.join(_bundled_dir(), "assets", "icon.ico")
             if os.path.isfile(icon):
                 try:
@@ -1024,10 +1060,46 @@ def run_gui(test_hook=None):
             self.browser_map = {browser_labels[b]: b for b in detect_browsers() if b in browser_labels}
             self.cookies_cb.config(values=["не использовать"] + list(self.browser_map.keys()))
 
+            # --- свой прокси (необязательно, SOCKS5) — всё в одной строке
+            prow = ttk.Frame(frm)
+            prow.grid(row=11, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
+            ttk.Label(prow, text="Прокси (SOCKS5):").pack(side="left")
+            self.proxy_enabled_var = tk.BooleanVar(value=False)
+            self.proxy_check = ttk.Checkbutton(prow, text="Использовать",
+                                               variable=self.proxy_enabled_var,
+                                               command=self._proxy_toggled)
+            self.proxy_check.pack(side="left", padx=(8, 12))
+            ttk.Label(prow, text="IP:").pack(side="left")
+            self.proxy_ip_var = tk.StringVar()
+            self.proxy_ip_entry = ttk.Entry(prow, textvariable=self.proxy_ip_var, width=13)
+            self.proxy_ip_entry.pack(side="left", padx=(2, 8))
+            ttk.Label(prow, text="Порт:").pack(side="left")
+            self.proxy_port_var = tk.StringVar()
+            self.proxy_port_entry = ttk.Entry(prow, textvariable=self.proxy_port_var, width=6)
+            self.proxy_port_entry.pack(side="left", padx=(2, 8))
+            ttk.Label(prow, text="Логин:").pack(side="left")
+            self.proxy_login_var = tk.StringVar()
+            self.proxy_login_entry = ttk.Entry(prow, textvariable=self.proxy_login_var, width=10)
+            self.proxy_login_entry.pack(side="left", padx=(2, 8))
+            ttk.Label(prow, text="Пароль:").pack(side="left")
+            self.proxy_pass_var = tk.StringVar()
+            self.proxy_pass_entry = ttk.Entry(prow, textvariable=self.proxy_pass_var,
+                                              width=10, show="*")
+            self.proxy_pass_entry.pack(side="left")
+            self.proxy_eye_btn = tk.Button(prow, text="👁", width=3,
+                                           command=self._toggle_pass_visibility,
+                                           takefocus=0, relief="raised", bd=1,
+                                           cursor="hand2")
+            self.proxy_eye_btn.pack(side="left", padx=(4, 0))
+            for w in (self.proxy_ip_entry, self.proxy_port_entry,
+                      self.proxy_login_entry, self.proxy_pass_entry,
+                      self.proxy_eye_btn):
+                w.config(state="disabled")
+
             # --- папка
-            ttk.Label(frm, text="Папка для сохранения:").grid(row=11, column=0, sticky="w", **pad)
+            ttk.Label(frm, text="Папка для сохранения:").grid(row=12, column=0, sticky="w", **pad)
             row5 = ttk.Frame(frm)
-            row5.grid(row=12, column=0, columnspan=3, sticky="ew", padx=12)
+            row5.grid(row=13, column=0, columnspan=3, sticky="ew", padx=12)
             row5.columnconfigure(0, weight=1)
             self.folder_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
             self.folder_entry = ttk.Entry(row5, textvariable=self.folder_var)
@@ -1036,19 +1108,19 @@ def run_gui(test_hook=None):
 
             # --- прогресс
             self.progress = ttk.Progressbar(frm, mode="determinate", maximum=1000)
-            self.progress.grid(row=13, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
+            self.progress.grid(row=14, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
             self.progress_label = tk.Label(frm, text="", anchor="w", fg="#555555")
-            self.progress_label.grid(row=14, column=0, columnspan=3, sticky="ew", padx=12)
+            self.progress_label.grid(row=15, column=0, columnspan=3, sticky="ew", padx=12)
 
             # --- статус
             self.status_var = tk.StringVar(value="Вставьте ссылку и нажмите «Найти видео».")
             self.status_label = tk.Label(frm, textvariable=self.status_var, anchor="w",
                                          justify="left", wraplength=580, fg="#333333")
-            self.status_label.grid(row=15, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
+            self.status_label.grid(row=16, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
 
             # --- кнопки
             row10 = ttk.Frame(frm)
-            row10.grid(row=16, column=0, columnspan=3, pady=(4, 0))
+            row10.grid(row=17, column=0, columnspan=3, pady=(4, 0))
             self.btn_download = ttk.Button(row10, text="Скачать", command=self.start_download, state="disabled")
             self.btn_download.grid(row=0, column=0, ipadx=20, padx=6)
             self.btn_cancel = ttk.Button(row10, text="Отмена", command=self.cancel, state="disabled")
@@ -1061,7 +1133,7 @@ def run_gui(test_hook=None):
 
             # --- тема
             theme_row = ttk.Frame(frm)
-            theme_row.grid(row=17, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
+            theme_row.grid(row=18, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
             ttk.Label(theme_row, text="Тёмная тема:").grid(row=0, column=0)
             self.dark_var = tk.BooleanVar(value=False)
             ttk.Checkbutton(theme_row, variable=self.dark_var,
@@ -1078,7 +1150,8 @@ def run_gui(test_hook=None):
             # (и Alt-бит в state!) — поэтому ловим ВСЕ клавиши (<Key>) и
             # распознаём ярлыки по keycode + char + keysym вместе.
             _install_cyrillic_shortcuts(self.root)
-            for w in (self.url_entry, self.folder_entry):
+            for w in (self.url_entry, self.folder_entry, self.proxy_login_entry,
+                      self.proxy_pass_entry):
                 w.bind("<Key>", self._entry_shortcuts)
             self.root.bind("<Key>", self._layout_shortcuts)
 
@@ -1121,6 +1194,8 @@ def run_gui(test_hook=None):
         def _apply_theme(self, dark):
             """Тёмная тема — через стиль clam с явной палитрой; светлая —
             возврат к системной теме, как было при запуске."""
+            self._dark_on = dark
+            self._update_eye_button()
             self._set_dark_titlebar(dark)
             style = self.style
             if dark:
@@ -1194,6 +1269,40 @@ def run_gui(test_hook=None):
         def clear_url(self):
             self.url_var.set("")
             self.url_entry.focus_set()
+
+        def _toggle_pass_visibility(self):
+            """«Глаз» у поля пароля: показывает/скрывает вводимые символы."""
+            self._pass_visible = not getattr(self, "_pass_visible", False)
+            self.proxy_pass_entry.config(show="" if self._pass_visible else "*")
+            self._update_eye_button()
+
+        def _update_eye_button(self):
+            """Вид кнопки-«глаза»: подсвечена, когда пароль показан."""
+            dark = bool(getattr(self, "_dark_on", False))
+            if getattr(self, "_pass_visible", False):
+                bg = "#4a9eff" if dark else "#cfe3ff"
+                fg = "#ffffff" if dark else "#1a3a6b"
+                relief = "sunken"
+            else:
+                bg = "#3f3f46" if dark else "SystemButtonFace"
+                fg = "#e8e8e8" if dark else "SystemButtonText"
+                relief = "raised"
+            try:
+                self.proxy_eye_btn.config(bg=bg, fg=fg, relief=relief,
+                                          activebackground=bg, activeforeground=fg,
+                                          disabledbackground=bg,
+                                          disabledforeground=fg)
+            except Exception:
+                pass
+
+        def _proxy_toggled(self):
+            """Чекбокс «Использовать» прокси: включает/гасит поля IP/Порт/Логин/Пароль
+            и кнопку-«глаз»."""
+            st = "normal" if self.proxy_enabled_var.get() else "disabled"
+            for w in (self.proxy_ip_entry, self.proxy_port_entry,
+                      self.proxy_login_entry, self.proxy_pass_entry,
+                      self.proxy_eye_btn):
+                w.config(state=st)
 
         def _playlist_toggled(self):
             """Галочка «Скачать весь плейлист»: при включении гасим поля
@@ -1392,8 +1501,17 @@ def run_gui(test_hook=None):
             def warn_cb(text):
                 self.ui(lambda: self.set_status(text))
 
+            active_proxy, proxy_err = _build_proxy_url(
+                self.proxy_enabled_var.get(), self.proxy_ip_var.get(),
+                self.proxy_port_var.get(), self.proxy_login_var.get(),
+                self.proxy_pass_var.get())
+            if proxy_err:
+                self.ui(lambda: self._fetch_failed(proxy_err))
+                return
+
             try:
-                info, clients, playlist = fetch_info(url, cookies_browser=cookies, warn=warn_cb)
+                info, clients, playlist = fetch_info(url, cookies_browser=cookies,
+                                                     warn=warn_cb, proxy=active_proxy)
             except yt_dlp.utils.YoutubeDLError as e:
                 msg = str(e)
                 self.ui(lambda: self._fetch_failed(msg))
@@ -1478,6 +1596,13 @@ def run_gui(test_hook=None):
                     self.set_status("Фрагмент применяется только к одному видео — "
                                     "снимите «Скачать весь плейлист».")
                     return
+                active_proxy, proxy_err = _build_proxy_url(
+                    self.proxy_enabled_var.get(), self.proxy_ip_var.get(),
+                    self.proxy_port_var.get(), self.proxy_login_var.get(),
+                    self.proxy_pass_var.get())
+                if proxy_err:
+                    self.set_status(proxy_err)
+                    return
                 opt = next((o for o in self.options if o["label"] == label), self.options[0])
                 mp3 = self._is_mp3_mode()
                 bitrate = self._mp3_bitrate() if mp3 else ""
@@ -1498,7 +1623,8 @@ def run_gui(test_hook=None):
                 self.set_status(f"Загрузка плейлиста ({n} видео, {label})…")
                 threading.Thread(target=self._worker_playlist,
                                  args=(self.playlist, opt, pl_dir,
-                                       self._selected_browser(), mp3, bitrate, codec),
+                                       self._selected_browser(), mp3, bitrate, codec,
+                                       active_proxy),
                                  daemon=True).start()
                 return
             opt = next((o for o in self.options if o["label"] == label), self.options[0])
@@ -1528,6 +1654,13 @@ def run_gui(test_hook=None):
                     self.set_status("Начало фрагмента должно быть меньше конца.")
                     return
                 frag = (start, end, bool(self.frag_exact_var.get()))
+            active_proxy, proxy_err = _build_proxy_url(
+                self.proxy_enabled_var.get(), self.proxy_ip_var.get(),
+                self.proxy_port_var.get(), self.proxy_login_var.get(),
+                self.proxy_pass_var.get())
+            if proxy_err:
+                self.set_status(proxy_err)
+                return
             # уникальное имя: не трогаем уже скачанные файлы — « (1)», « (2)»…
             ext = "mp3" if mp3 else (opt.get("container") or None)
             out_base = _unique_base(folder, _safe_filename(self._video_title), ext)
@@ -1540,7 +1673,8 @@ def run_gui(test_hook=None):
             self.set_status(f"Загрузка ({what})…")
             threading.Thread(target=self._worker_download,
                              args=(url, opt, folder, self._selected_browser(),
-                                   mp3, bitrate, embed_cover, out_base, frag),
+                                   mp3, bitrate, embed_cover, out_base, frag,
+                                   active_proxy),
                              daemon=True).start()
 
         def _hook(self, d):
@@ -1564,7 +1698,8 @@ def run_gui(test_hook=None):
                 self.set_status("Склейка видео и звука через ffmpeg (без потери качества)…")
 
         def _worker_download(self, url, opt, folder, cookies, mp3=False, bitrate="",
-                             embed_cover=False, out_base="", frag=None):
+                             embed_cover=False, out_base="", frag=None, proxy=None):
+            pass  # заглушка для структуры; ниже — реальная версия
             def pp_hook(d):
                 if d.get("status") == "started" and d.get("postprocessor") == "Merger":
                     self.ui(self._merge_phase)
@@ -1604,6 +1739,8 @@ def run_gui(test_hook=None):
                 "progress_hooks": [self._hook],
                 "postprocessor_hooks": [pp_hook],
             }
+            if proxy:
+                base_opts["proxy"] = proxy
             if mp3:
                 # только звук + перекодирование в MP3 через ffmpeg (libmp3lame);
                 # «high» в format_id помогает сайтам без метаданных (OK.ru)
@@ -1661,7 +1798,7 @@ def run_gui(test_hook=None):
                     shutil.rmtree(temp_dir, ignore_errors=True)
 
         def _worker_playlist(self, playlist, opt, pl_dir, cookies, mp3=False, bitrate="",
-                             codec=None):
+                             codec=None, proxy=None):
             """Скачивает все видео плейлиста: по одному через run_ydl,
             с докачкой, пропуском готовых и отчётом по ошибкам.
             Папка pl_dir подготовлена в start_download."""
@@ -1685,6 +1822,8 @@ def run_gui(test_hook=None):
                 "concurrent_fragment_downloads": 4,
                 "progress_hooks": [self._hook],
             }
+            if self._active_proxy:
+                base_opts["proxy"] = self._active_proxy
             if mp3:
                 base_opts["format"] = "bestaudio[format_id*=high]/bestaudio/best"
                 base_opts["postprocessors"] = [
