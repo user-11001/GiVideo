@@ -574,6 +574,51 @@ def _unique_base(folder, base, ext=None):
     return candidate
 
 
+def _unique_dir(path):
+    """Свободное имя папки: при конфликте добавляет '-2', '-3'…"""
+    if not os.path.exists(path):
+        return path
+    n = 2
+    while n <= 999:
+        cand = f"{path}-{n}"
+        if not os.path.exists(cand):
+            return cand
+        n += 1
+    return path
+
+
+def _playlist_target_dir(folder, playlist, can_continue, last_dir):
+    """Папка для скачивания плейлиста: при докачке (сбой/отмена) — та же
+    подпапка, иначе свободная (при конфликте — 'Название-2', 'Название-3'…)."""
+    if can_continue and last_dir and os.path.isdir(last_dir):
+        return last_dir
+    return _unique_dir(os.path.join(folder, _safe_filename(playlist.get("title") or "")))
+
+
+def _rename_with_index(pl_dir, cur_path, prefix, real_title):
+    """Переименовывает скачанный файл в «prefix + реальное название».
+
+    Используется в режиме плейлиста: название из плоского списка может
+    отсутствовать (тогда файл назван по id) — настоящее название берётся
+    из yt-dlp после скачивания. Возвращает итоговый путь."""
+    ext = os.path.splitext(cur_path)[1].lstrip(".")
+    desired_base = _safe_filename(prefix + real_title)
+    desired = desired_base + ("." + ext if ext else "")
+    if os.path.basename(cur_path).lower() == desired.lower():
+        return cur_path  # уже назван правильно
+    if not os.path.isfile(cur_path):
+        return cur_path
+    new_base = _unique_base(pl_dir, desired_base, ext or None)
+    new_path = os.path.join(pl_dir, new_base + ("." + ext if ext else ""))
+    if new_path == cur_path:
+        return cur_path
+    try:
+        os.rename(cur_path, new_path)
+        return new_path
+    except Exception:
+        return cur_path
+
+
 def _parse_timecode(s):
     """'ЧЧ:ММ:СС', 'ММ:СС', 'СС' (доли секунды — через точку) → секунды или None."""
     s = (s or "").strip().replace(",", ".")
@@ -872,6 +917,7 @@ def run_gui(test_hook=None):
             self._video_duration = None
             self._can_continue = False
             self.playlist = None
+            self._last_pl_dir = None
             self.style = ttk.Style(self.root)
             self._orig_theme = self.style.theme_use()
 
@@ -915,10 +961,18 @@ def run_gui(test_hook=None):
 
             # --- плейлист (активен, когда найден плейлист)
             self.playlist_var = tk.BooleanVar(value=False)
-            self.playlist_check = ttk.Checkbutton(frm, text="Скачать весь плейлист",
+            self.playlist_codec_var = tk.StringVar(value="Лучший из доступных")
+            rowpl = ttk.Frame(frm)
+            rowpl.grid(row=5, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
+            self.playlist_check = ttk.Checkbutton(rowpl, text="Скачать весь плейлист",
                                                   variable=self.playlist_var, state="disabled",
                                                   command=self._playlist_toggled)
-            self.playlist_check.grid(row=5, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
+            self.playlist_check.grid(row=0, column=0, sticky="w")
+            ttk.Label(rowpl, text="Формат:").grid(row=0, column=1, padx=(14, 4))
+            self.playlist_codec_cb = ttk.Combobox(
+                rowpl, textvariable=self.playlist_codec_var, state="disabled", width=20,
+                values=["Лучший из доступных", "H.264 · .mp4", "VP9 · .webm"])
+            self.playlist_codec_cb.grid(row=0, column=2)
 
             # --- тип загрузки (видео или MP3)
             ttk.Label(frm, text="Тип загрузки:").grid(row=6, column=0, sticky="w", **pad)
@@ -1149,6 +1203,36 @@ def run_gui(test_hook=None):
             self.frag_start_entry.config(state=st)
             self.frag_end_entry.config(state=st)
             self.frag_exact_cb.config(state=st)
+            self._update_codec_cb_state()
+
+        def _update_codec_cb_state(self):
+            """Выбор формата плейлиста активен только при включённой галочке
+            «весь плейлист» и видеорежиме (для MP3 кодек не важен)."""
+            pl = bool(self.playlist and self.playlist_var.get())
+            mp3 = self._is_mp3_mode()
+            self.playlist_codec_cb.config(
+                state="readonly" if (pl and not mp3) else "disabled")
+
+        def _playlist_codec_key(self):
+            """Ключ кодека из выпадающего списка формата плейлиста."""
+            return {"H.264 · .mp4": "h264", "VP9 · .webm": "vp9"}.get(
+                self.playlist_codec_var.get())
+
+        def _playlist_format_selector(self, height, codec):
+            """Универсальный селектор формата для видео плейлиста (без
+            format_id). codec: None — любой кодек; 'h264'/'vp9' — предпочтение
+            кодека с фолбэком на лучший доступный (у части видео/высот
+            выбранного кодека может не быть)."""
+            h_part = f"[height<={height}]" if height else ""
+            if codec == "h264":
+                return (f"bestvideo[vcodec^=avc1]{h_part}+bestaudio[acodec^=mp4a]/"
+                        f"bestvideo[vcodec^=avc1]{h_part}+bestaudio/"
+                        f"bestvideo{h_part}+bestaudio/best{h_part}")
+            if codec == "vp9":
+                return (f"bestvideo[vcodec^=vp09]{h_part}+bestaudio[acodec^=opus]/"
+                        f"bestvideo[vcodec^=vp09]{h_part}+bestaudio/"
+                        f"bestvideo{h_part}+bestaudio/best{h_part}")
+            return f"bestvideo{h_part}+bestaudio/best{h_part}"
 
         def continue_download(self):
             """«Продолжить» после ошибки/отмены: повторный запуск загрузки —
@@ -1283,6 +1367,7 @@ def run_gui(test_hook=None):
             self.cover_check.config(state="normal" if mp3 else "disabled")
             self.quality_cb.config(state="disabled" if mp3 else
                                    ("readonly" if self.options else "disabled"))
+            self._update_codec_cb_state()
 
         def fetch(self):
             if self.busy or yt_dlp is None:
@@ -1397,6 +1482,13 @@ def run_gui(test_hook=None):
                 mp3 = self._is_mp3_mode()
                 bitrate = self._mp3_bitrate() if mp3 else ""
                 n = len(self.playlist["entries"])
+                codec = self._playlist_codec_key()
+                # докачка после сбоя — в ту же подпапку; новая загрузка —
+                # свободная подпапка («Название-2», «Название-3»…)
+                pl_dir = _playlist_target_dir(folder, self.playlist,
+                                              self._can_continue, self._last_pl_dir)
+                os.makedirs(pl_dir, exist_ok=True)
+                self._last_pl_dir = pl_dir
                 self.cancel_flag = False
                 self._dl_is_mp3 = mp3
                 self._can_continue = False
@@ -1405,8 +1497,8 @@ def run_gui(test_hook=None):
                 self.btn_open.config(state="disabled")
                 self.set_status(f"Загрузка плейлиста ({n} видео, {label})…")
                 threading.Thread(target=self._worker_playlist,
-                                 args=(self.playlist, opt, folder,
-                                       self._selected_browser(), mp3, bitrate),
+                                 args=(self.playlist, opt, pl_dir,
+                                       self._selected_browser(), mp3, bitrate, codec),
                                  daemon=True).start()
                 return
             opt = next((o for o in self.options if o["label"] == label), self.options[0])
@@ -1568,21 +1660,16 @@ def run_gui(test_hook=None):
                 if temp_dir:
                     shutil.rmtree(temp_dir, ignore_errors=True)
 
-        def _worker_playlist(self, playlist, opt, folder, cookies, mp3=False, bitrate=""):
+        def _worker_playlist(self, playlist, opt, pl_dir, cookies, mp3=False, bitrate="",
+                             codec=None):
             """Скачивает все видео плейлиста: по одному через run_ydl,
-            с докачкой, пропуском готовых и отчётом по ошибкам."""
+            с докачкой, пропуском готовых и отчётом по ошибкам.
+            Папка pl_dir подготовлена в start_download."""
             def warn_cb(text):
                 self.ui(lambda: self.set_status(text))
 
             entries = playlist["entries"]
             total = len(entries)
-            pl_dir = os.path.join(folder, _safe_filename(playlist["title"]))
-            try:
-                os.makedirs(pl_dir, exist_ok=True)
-            except Exception as e:
-                self.ui(lambda: self._download_failed(
-                    f"Не удалось создать подпапку плейлиста: {e}"))
-                return
 
             base_opts = {
                 "quiet": True,
@@ -1630,9 +1717,11 @@ def run_gui(test_hook=None):
                     err += 1
                     errors.append(f"{idx}. {title_e}: нет ссылки")
                     continue
-                base = _safe_filename(f"{idx:02d} - {title_e}")
-                # докачка: готовый файл (не .part) уже есть — пропуск
-                exists = any(f.lower().startswith((base + ".").lower())
+                prefix = f"{idx:02d} - "
+                base = _safe_filename(prefix + title_e)
+                # докачка: готовый файл с таким номером уже есть — пропуск
+                # (.part не считается — он недокачан и будет продолжен)
+                exists = any(f.lower().startswith(prefix.lower())
                              and not f.lower().endswith(".part")
                              for f in os.listdir(pl_dir))
                 if exists:
@@ -1644,11 +1733,19 @@ def run_gui(test_hook=None):
                         self.set_status(f"Скачиваю {i}/{n}: {t}"))
                 self.ui(self.progress_reset)
                 opts = dict(base_opts)
+                opts["format"] = self._playlist_format_selector(opt.get("height"), codec)
                 opts["outtmpl"] = {"default": os.path.join(pl_dir, base + ".%(ext)s")}
                 try:
-                    run_ydl(url_e, opts, download=True,
-                            clients_hint=self.current_clients,
-                            cookies_browser=cookies, warn=warn_cb)
+                    v, _cl = run_ydl(url_e, opts, download=True,
+                                     clients_hint=self.current_clients,
+                                     cookies_browser=cookies, warn=warn_cb)
+                    # настоящее название — из yt-dlp: плоский список плейлиста
+                    # может не содержать названий (тогда файл назван по id)
+                    real_title = v.get("title") or title_e
+                    cur_path = (v.get("requested_downloads") or [{}])[0].get(
+                        "filepath") or ""
+                    if cur_path and os.path.isfile(cur_path):
+                        cur_path = _rename_with_index(pl_dir, cur_path, prefix, real_title)
                     ok += 1
                 except yt_dlp.utils.DownloadCancelled:
                     self.ui(lambda o=ok, e=err, s=skip: done(o, e, s, cancelled=True))
