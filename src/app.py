@@ -23,7 +23,8 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_TITLE = "GiVideo - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
+APP_VERSION = "3.0"
+APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
 THEME_DARK = {
@@ -1063,7 +1064,7 @@ def run_gui(test_hook=None):
             # --- свой прокси (необязательно, SOCKS5) — всё в одной строке
             prow = ttk.Frame(frm)
             prow.grid(row=11, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
-            ttk.Label(prow, text="Прокси (SOCKS5):").pack(side="left")
+            ttk.Label(prow, text="Прокси:").pack(side="left")
             self.proxy_enabled_var = tk.BooleanVar(value=False)
             self.proxy_check = ttk.Checkbutton(prow, text="Использовать",
                                                variable=self.proxy_enabled_var,
