@@ -11,6 +11,12 @@ import subprocess
 import sys
 import tempfile
 
+# Названия роликов бывают с любыми символами (например, «｜» U+FF5C) —
+# консоль Windows (cp1251) их не умеет; печатаем с заменой, чтобы тест
+# не падал на выводе: сама программа тут ни при чём.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from app import fetch_info, find_ffmpeg, run_ydl  # noqa: E402

@@ -7,6 +7,7 @@ GUI на tkinter, движок загрузки — yt-dlp, склейка ви�
 
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -23,7 +24,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "3.0"
+APP_VERSION = "3.1 beta"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -808,6 +809,104 @@ def _build_proxy_url(enabled, ip, port, login, password):
     return f"socks5://{auth}{ip}:{port}", None
 
 
+# --- «найти бесплатный из интернета»: SOCKS5 из открытого списка -------------
+
+# Страны, прокси из которых не предлагаем (ISO-коды источника).
+_PROXY_FORBIDDEN_COUNTRIES = frozenset({"UA", "PL", "CN", "IQ", "IR", "KP", "TM"})
+
+# Машиночитаемый API открытого списка бесплатных SOCKS5: страна, время
+# ответа и свежесть проверки у каждого адреса. Сайты-списки 2ip.io и
+# best-proxies.ru отдают страницы только после JS-проверки браузера
+# (программе отвечают 503), поэтому источник — открытый API Geonode.
+_PROXY_SOURCE_URL = ("https://proxylist.geonode.com/api/proxy-list"
+                     "?protocols=socks5&limit=50&sort_by=lastChecked&sort_type=desc")
+_PROXY_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+
+def _parse_geonode(data):
+    """Разбирает ответ API: [(ip, порт, ISO-код страны), …] — только
+    корректные SOCKS5 из разрешённых стран, сверху — с лучшим процентом
+    успешных проверок (upTime)."""
+    rows = []
+    for r in data.get("data") or []:
+        ip = str(r.get("ip") or "").strip()
+        port = str(r.get("port") or "").strip()
+        if not ip or not port.isdigit() or not (1 <= int(port) <= 65535):
+            continue
+        if r.get("country") in _PROXY_FORBIDDEN_COUNTRIES:
+            continue
+        rows.append({"ip": ip, "port": port, "cc": str(r.get("country") or ""),
+                     "up": float(r.get("upTime") or 0)})
+    rows.sort(key=lambda r: r["up"], reverse=True)
+    return [(r["ip"], r["port"], r["cc"]) for r in rows]
+
+
+def _fetch_free_socks5(timeout=20):
+    """Скачивает список бесплатных SOCKS5 (см. _parse_geonode)."""
+    req = urllib.request.Request(_PROXY_SOURCE_URL, headers=_PROXY_UA)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return _parse_geonode(json.loads(resp.read().decode("utf-8", "ignore")))
+
+
+def _socks5_alive(ip, port, timeout=4.0):
+    """Отвечает ли адрес как SOCKS5-сервер: TCP-подключение + рукопожатие
+    (приветствие 05 01 00, в ответ ждём 05 00 — «без авторизации»)."""
+    try:
+        with socket.create_connection((ip, int(port)), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(b"\x05\x01\x00")
+            return s.recv(2) == b"\x05\x00"
+    except OSError:
+        return False
+
+
+def _pick_random_proxy(batch_size=10, timeout=20, report=None):
+    """Ищет случайный живой бесплатный SOCKS5 из разрешённых стран.
+
+    Кандидаты (топ-30 по проценту успешных проверок) проверяются
+    параллельно, партиями по batch_size штук — вся партия занимает
+    секунды, а не минуты. report — необязательный колбэк для
+    промежуточных сообщений.
+    Возвращает (ip, порт, страна) при успехе или (None, None, причина)."""
+    try:
+        candidates = _fetch_free_socks5(timeout=timeout)
+    except Exception as e:
+        return None, None, "список бесплатных прокси не открылся (%s)" % e
+    candidates = candidates[:30]  # только свежие и с высоким процентом успеха
+    if not candidates:
+        return None, None, ("в списке не осталось бесплатных прокси из "
+                            "разрешённых стран — попробуйте позже")
+    random.shuffle(candidates)
+    pool = candidates[:batch_size * 3]
+    alive = []
+    for start in range(0, len(pool), batch_size):
+        batch = pool[start:start + batch_size]
+        if report:
+            report("Ищу бесплатный прокси (проверяю %d вариантов одновременно)%s…"
+                   % (len(batch),
+                      ", первые не ответили" if start else ""))
+        threads = []
+        lock = threading.Lock()
+
+        def _probe(ip, port, cc):
+            if _socks5_alive(ip, port):
+                with lock:
+                    alive.append((ip, port, cc))
+
+        for ip, port, cc in batch:
+            t = threading.Thread(target=_probe, args=(ip, port, cc), daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+        if alive:
+            ip, port, cc = random.choice(alive)
+            return ip, port, cc
+    return None, None, ("ни один из %d проверенных бесплатных прокси не ответил "
+                        "(бесплатные прокси часто умирают) — попробуйте ещё раз"
+                        % len(pool))
+
+
 def fetch_info(url, cookies_browser=None, warn=None, proxy=None):
     """Полная информация о видео или плейлисте.
 
@@ -959,7 +1058,7 @@ def run_gui(test_hook=None):
             self._orig_theme = self.style.theme_use()
 
             root.title(APP_TITLE)
-            root.minsize(620, 590)
+            root.minsize(620, 620)
             icon = os.path.join(_bundled_dir(), "assets", "icon.ico")
             if os.path.isfile(icon):
                 try:
@@ -1097,10 +1196,19 @@ def run_gui(test_hook=None):
                       self.proxy_eye_btn):
                 w.config(state="disabled")
 
+            # --- «найти бесплатный из интернета» — автоподбор бесплатного SOCKS5
+            findrow = ttk.Frame(frm)
+            findrow.grid(row=12, column=0, columnspan=3, sticky="w", padx=12, pady=(3, 0))
+            self.proxy_find_var = tk.BooleanVar(value=False)
+            self.proxy_find_check = ttk.Checkbutton(
+                findrow, text="найти бесплатный из интернета",
+                variable=self.proxy_find_var, command=self._proxy_find_toggled)
+            self.proxy_find_check.pack(side="left")
+
             # --- папка
-            ttk.Label(frm, text="Папка для сохранения:").grid(row=12, column=0, sticky="w", **pad)
+            ttk.Label(frm, text="Папка для сохранения:").grid(row=13, column=0, sticky="w", **pad)
             row5 = ttk.Frame(frm)
-            row5.grid(row=13, column=0, columnspan=3, sticky="ew", padx=12)
+            row5.grid(row=14, column=0, columnspan=3, sticky="ew", padx=12)
             row5.columnconfigure(0, weight=1)
             self.folder_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
             self.folder_entry = ttk.Entry(row5, textvariable=self.folder_var)
@@ -1109,19 +1217,19 @@ def run_gui(test_hook=None):
 
             # --- прогресс
             self.progress = ttk.Progressbar(frm, mode="determinate", maximum=1000)
-            self.progress.grid(row=14, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
+            self.progress.grid(row=15, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
             self.progress_label = tk.Label(frm, text="", anchor="w", fg="#555555")
-            self.progress_label.grid(row=15, column=0, columnspan=3, sticky="ew", padx=12)
+            self.progress_label.grid(row=16, column=0, columnspan=3, sticky="ew", padx=12)
 
             # --- статус
             self.status_var = tk.StringVar(value="Вставьте ссылку и нажмите «Найти видео».")
             self.status_label = tk.Label(frm, textvariable=self.status_var, anchor="w",
                                          justify="left", wraplength=580, fg="#333333")
-            self.status_label.grid(row=16, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
+            self.status_label.grid(row=17, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
 
             # --- кнопки
             row10 = ttk.Frame(frm)
-            row10.grid(row=17, column=0, columnspan=3, pady=(4, 0))
+            row10.grid(row=18, column=0, columnspan=3, pady=(4, 0))
             self.btn_download = ttk.Button(row10, text="Скачать", command=self.start_download, state="disabled")
             self.btn_download.grid(row=0, column=0, ipadx=20, padx=6)
             self.btn_cancel = ttk.Button(row10, text="Отмена", command=self.cancel, state="disabled")
@@ -1134,7 +1242,7 @@ def run_gui(test_hook=None):
 
             # --- тема
             theme_row = ttk.Frame(frm)
-            theme_row.grid(row=18, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
+            theme_row.grid(row=19, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
             ttk.Label(theme_row, text="Тёмная тема:").grid(row=0, column=0)
             self.dark_var = tk.BooleanVar(value=False)
             ttk.Checkbutton(theme_row, variable=self.dark_var,
@@ -1304,6 +1412,52 @@ def run_gui(test_hook=None):
                       self.proxy_login_entry, self.proxy_pass_entry,
                       self.proxy_eye_btn):
                 w.config(state=st)
+
+        def _proxy_find_toggled(self):
+            """Чекбокс «найти бесплатный»: при включении в фоне ищем живой
+            бесплатный SOCKS5 из разрешённых стран и вписываем его в поля
+            IP/Порт, включая галочку «Использовать». Снятие галочки ничего
+            не делает — поиск начинается только при её установке."""
+            if not self.proxy_find_var.get():
+                return
+            self.proxy_find_check.config(state="disabled")
+            self.set_status("Ищу бесплатный прокси: скачиваю список…")
+            threading.Thread(target=self._worker_find_proxy, daemon=True).start()
+
+        def _worker_find_proxy(self):
+            """Поиск бесплатного прокси в фоне: список → фильтр запрещённых
+            стран → до 30 вариантов с проверкой SOCKS5-рукопожатия."""
+            def report(msg):
+                try:
+                    self.ui(lambda: self.set_status(msg))
+                except RuntimeError:
+                    pass  # окно уже закрыто — поток умрёт вместе с программой
+
+            ip, port, extra = _pick_random_proxy(report=report)
+
+            def finish():
+                self.proxy_find_var.set(False)
+                self.proxy_find_check.config(state="normal")
+                if ip:
+                    self.proxy_enabled_var.set(True)
+                    self._proxy_toggled()  # включает поля ввода
+                    self.proxy_ip_var.set(ip)
+                    self.proxy_port_var.set(port)
+                    self.proxy_login_var.set("")
+                    self.proxy_pass_var.set("")
+                    self.set_status(
+                        "Найден бесплатный прокси %s:%s (страна %s) — вписан в поля, "
+                        "«Использовать» включено. Бесплатные прокси медленные и часто "
+                        "умирают: если загрузка через него не пошла — снимите и снова "
+                        "поставьте галочку «найти бесплатный», будет найден другой."
+                        % (ip, port, extra or "?"))
+                else:
+                    self.set_status("Прокси найти не удалось: %s." % extra)
+
+            try:
+                self.ui(finish)
+            except RuntimeError:
+                pass  # окно уже закрыто
 
         def _playlist_toggled(self):
             """Галочка «Скачать весь плейлист»: при включении гасим поля
