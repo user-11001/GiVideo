@@ -24,7 +24,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "3.1 beta"
+APP_VERSION = "3.1"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -40,6 +40,23 @@ THEME_DARK = {
     "button_active": "#4b4b54",
     "accent": "#4a9eff",    # полоса прогресса
     "trough": "#3a3a3a",
+}
+
+# Светлая палитра: те же ключи, тот же движок clam — меняются только цвета.
+# Раньше светлая тема была системной («vista»), у которой другие внутренние
+# отступы виджетов, поэтому при каждом переключении всё съезжало на пиксели.
+THEME_LIGHT = {
+    "bg": "#f0f0f0",        # окно и панели
+    "fg": "#000000",        # основной текст
+    "muted": "#555555",     # вторичный текст (строка прогресса)
+    "status": "#333333",    # строка статуса
+    "field_bg": "#ffffff",  # поля ввода и выпадающие списки
+    "field_fg": "#000000",
+    "button_bg": "#e1e1e1",
+    "button_fg": "#000000",
+    "button_active": "#c9c9c9",
+    "accent": "#4a9eff",    # полоса прогресса
+    "trough": "#c8c8c8",
 }
 
 
@@ -907,6 +924,134 @@ def _pick_random_proxy(batch_size=10, timeout=20, report=None):
                         % len(pool))
 
 
+def _check_indicator_images(dark, size=13):
+    """Картинки индикатора ttk.Checkbutton: пустой квадрат и квадрат с
+    заполненным квадратиком внутри (вместо крестика движка clam).
+    Рисуются в 4x и уменьшаются, запечены под светлую/тёмную тему.
+    Возвращает dict off/on/off_dis/on_dis с ImageTk.PhotoImage
+    (вызывать после создания окна)."""
+    from PIL import Image, ImageDraw, ImageTk
+
+    if dark:
+        box_bg, border, mark = "#3a3a3a", "#8a8a8a", "#e8e8e8"
+        page = "#2b2b2b"
+    else:
+        box_bg, border, mark = "#ffffff", "#909090", "#1a1a1a"
+        page = "#f0f0f0"
+    s = 4
+    W = size * s
+
+    def dim(c):
+        return _blend_hex(c, page, 0.5)
+
+    def box(bbg, bcol, mcol):
+        img = Image.new("RGB", (W, W), page)
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 0, W - 1, W - 1], fill=bbg, outline=bcol, width=s)
+        if mcol:
+            m = 4 * s
+            d.rectangle([m, m, W - 1 - m, W - 1 - m], fill=mcol)
+        return ImageTk.PhotoImage(img.resize((size, size), Image.LANCZOS))
+
+    return {
+        "off": box(box_bg, border, None),
+        "on": box(box_bg, border, mark),
+        "off_dis": box(dim(box_bg), dim(border), None),
+        "on_dis": box(dim(box_bg), dim(border), dim(mark)),
+    }
+
+
+def _subst_indicator(layout, elem):
+    """В раскладке ttk заменяет элемент Checkbutton.indicator на свой
+    (рекурсивно; раскладка — список кортежей (имя, opts) с children)."""
+    if isinstance(layout, list):
+        return [_subst_indicator(item, elem) for item in layout]
+    if isinstance(layout, tuple):
+        name, opts = layout
+        if name == "Checkbutton.indicator":
+            return (elem, dict(opts))
+        new_opts = {}
+        for k, v in opts.items():
+            if k == "children":
+                new_opts[k] = [_subst_indicator(child, elem) for child in v]
+            else:
+                new_opts[k] = v
+        return (name, new_opts)
+    return layout
+
+
+def _blend_hex(c1, c2, t):
+    """Смешивает цвета формата #rrggbb: t=0 — c1, t=1 — c2."""
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(a[i] + (b[i] - a[i]) * t)
+                                   for i in range(3))
+
+
+def _eye_icon_photo(open_eye, color="#111111", bg="#f0f0f0", size=20):
+    """Значок кнопки «показать пароль»: открытый глаз (миндалина, зрачок,
+    ресницы-лучи) или закрытый (та же миндалина без зрачка, ресницы вниз).
+    Рисуется в 4x и уменьшается — края чёткие и сглаженные. bg — цвет
+    кнопки: значок запекается на нём без прозрачности, потому что Tk
+    дизерингует полупрозрачные пиксели PhotoImage (шахматный шум на
+    тёмном фоне). Возвращает ImageTk.PhotoImage (вызывать после создания
+    окна)."""
+    import math
+
+    from PIL import Image, ImageDraw, ImageTk
+
+    def bezier(p0, p1, p2, n=28):
+        return [((1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0],
+                 (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1])
+                for t in (i / (n - 1) for i in range(n))]
+
+    s = 4
+    img = Image.new("RGB", (32 * s, 32 * s), bg)
+    d = ImageDraw.Draw(img)
+    w = round(1.9 * s)
+
+    if open_eye:
+        top = bezier((7, 16), (16, 7.6), (25, 16))
+        bot = bezier((7, 16), (16, 24.4), (25, 16))
+        d.line([(x * s, y * s) for x, y in top], fill=color, width=w,
+               joint="curve")
+        d.line([(x * s, y * s) for x, y in bot], fill=color, width=w,
+               joint="curve")
+        r = 3.6
+        d.ellipse([(16 - r) * s, (16 - r) * s, (16 + r) * s, (16 + r) * s],
+                  fill=color)
+        hr = 1.1  # блик на зрачке
+        d.ellipse([(14.8 - hr) * s, (14.8 - hr) * s,
+                   (14.8 + hr) * s, (14.8 + hr) * s],
+                  fill=(255, 255, 255, 255))
+        for a in (185, 215, 242, 270, 298, 325, 355):  # ресницы-лучи
+            r1, r2 = 10.8, 14.6
+            x1 = (16 + r1 * math.cos(math.radians(a))) * s
+            y1 = (16 + r1 * math.sin(math.radians(a))) * s
+            x2 = (16 + r2 * math.cos(math.radians(a))) * s
+            y2 = (16 + r2 * math.sin(math.radians(a))) * s
+            d.line([x1, y1, x2, y2], fill=color, width=w)
+    else:
+        # закрытый глаз: та же миндалина (без зрачка) + ресницы веером вниз
+        # от нижней дуги — направление каждой ресницы от центра глаза
+        top = bezier((7, 16), (16, 7.6), (25, 16))
+        bot = bezier((7, 16), (16, 24.4), (25, 16))
+        d.line([(x * s, y * s) for x, y in top], fill=color, width=w,
+               joint="curve")
+        d.line([(x * s, y * s) for x, y in bot], fill=color, width=w,
+               joint="curve")
+        for t in (0.08, 0.25, 0.41, 0.59, 0.75, 0.92):
+            px = (1 - t) ** 2 * 7 + 2 * (1 - t) * t * 16 + t * t * 25
+            py = (1 - t) ** 2 * 16 + 2 * (1 - t) * t * 24.4 + t * t * 16
+            dx, dy = px - 16, py - 16
+            norm = (dx * dx + dy * dy) ** 0.5 or 1
+            dx, dy = dx / norm, dy / norm
+            d.line([px * s, py * s, (px + dx * 5.5) * s, (py + dy * 5.5) * s],
+                   fill=color, width=w)
+
+    return ImageTk.PhotoImage(img.resize((size, size), Image.LANCZOS))
+
+
 def fetch_info(url, cookies_browser=None, warn=None, proxy=None):
     """Полная информация о видео или плейлисте.
 
@@ -1055,7 +1200,6 @@ def run_gui(test_hook=None):
             self.proxy_login_var = tk.StringVar()
             self.proxy_pass_var = tk.StringVar()
             self.style = ttk.Style(self.root)
-            self._orig_theme = self.style.theme_use()
 
             root.title(APP_TITLE)
             root.minsize(620, 620)
@@ -1106,7 +1250,7 @@ def run_gui(test_hook=None):
             self.playlist_check.grid(row=0, column=0, sticky="w")
             ttk.Label(rowpl, text="Формат:").grid(row=0, column=1, padx=(14, 4))
             self.playlist_codec_cb = ttk.Combobox(
-                rowpl, textvariable=self.playlist_codec_var, state="disabled", width=20,
+                rowpl, textvariable=self.playlist_codec_var, state="disabled", width=24,
                 values=["Лучший из доступных", "H.264 · .mp4", "VP9 · .webm"])
             self.playlist_codec_cb.grid(row=0, column=2)
 
@@ -1186,15 +1330,15 @@ def run_gui(test_hook=None):
             self.proxy_pass_entry = ttk.Entry(prow, textvariable=self.proxy_pass_var,
                                               width=10, show="*")
             self.proxy_pass_entry.pack(side="left")
-            self.proxy_eye_btn = tk.Button(prow, text="👁", width=3,
+            self.proxy_eye_btn = tk.Button(prow, text="", width=22, height=22,
                                            command=self._toggle_pass_visibility,
-                                           takefocus=0, relief="raised", bd=1,
-                                           cursor="hand2")
+                                           takefocus=0, relief="raised", bd=2,
+                                           cursor="arrow")
             self.proxy_eye_btn.pack(side="left", padx=(4, 0))
             for w in (self.proxy_ip_entry, self.proxy_port_entry,
-                      self.proxy_login_entry, self.proxy_pass_entry,
-                      self.proxy_eye_btn):
+                      self.proxy_login_entry, self.proxy_pass_entry):
                 w.config(state="disabled")
+            self._update_eye_button()  # значок: приглушённый закрытый глаз
 
             # --- «найти бесплатный из интернета» — автоподбор бесплатного SOCKS5
             findrow = ttk.Frame(frm)
@@ -1264,6 +1408,11 @@ def run_gui(test_hook=None):
                 w.bind("<Key>", self._entry_shortcuts)
             self.root.bind("<Key>", self._layout_shortcuts)
 
+            # светлая тема с первого кадра (тот же движок clam, что и в
+            # тёмной — иначе размеры виджетов у системной «vista» другие
+            # и при первом переключении всё съезжало)
+            self._apply_theme(False)
+
             # при открытии: если в буфере обмена ссылка — сразу в поле
             self._autofill_from_clipboard()
 
@@ -1301,52 +1450,65 @@ def run_gui(test_hook=None):
                 pass
 
         def _apply_theme(self, dark):
-            """Тёмная тема — через стиль clam с явной палитрой; светлая —
-            возврат к системной теме, как было при запуске."""
+            """Смена темы. Движок всегда clam — меняется только палитра
+            (THEME_LIGHT/THEME_DARK). У виджетов обоих тем одни и те же
+            метрики, поэтому при переключении ничего не сдвигается
+            (раньше светлая была системной «vista» с другими отступами)."""
             self._dark_on = dark
             self._update_eye_button()
             self._set_dark_titlebar(dark)
+            c = THEME_DARK if dark else THEME_LIGHT
             style = self.style
-            if dark:
-                c = THEME_DARK
+            if str(style.theme_use()) != "clam":
                 style.theme_use("clam")
-                style.configure(".", background=c["bg"], foreground=c["fg"],
-                                fieldbackground=c["field_bg"])
-                style.configure("TFrame", background=c["bg"])
-                style.configure("TLabel", background=c["bg"], foreground=c["fg"])
-                style.configure("TButton", background=c["button_bg"], foreground=c["button_fg"])
-                style.map("TButton",
-                          background=[("pressed", c["button_active"]),
-                                      ("active", c["button_active"])],
-                          foreground=[("disabled", "#888888")])
-                style.configure("TEntry", fieldbackground=c["field_bg"], foreground=c["field_fg"])
-                style.configure("TCombobox", fieldbackground=c["field_bg"],
-                                foreground=c["field_fg"], background=c["button_bg"],
-                                arrowcolor=c["fg"])
-                style.map("TCombobox",
-                          fieldbackground=[("readonly", c["field_bg"])],
-                          foreground=[("readonly", c["field_fg"])])
-                style.configure("TCheckbutton", background=c["bg"], foreground=c["fg"])
-                style.map("TCheckbutton", background=[("active", c["bg"])])
-                style.configure("Horizontal.TProgressbar", background=c["accent"],
-                                troughcolor=c["trough"], bordercolor=c["bg"],
-                                lightcolor=c["accent"], darkcolor=c["accent"])
-                self.root.configure(bg=c["bg"])
-                self.root.option_add("*TCombobox*Listbox.background", c["field_bg"])
-                self.root.option_add("*TCombobox*Listbox.foreground", c["field_fg"])
-                self.root.option_add("*TCombobox*Listbox.selectBackground", c["accent"])
-                self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
-                self.progress_label.config(bg=c["bg"], fg=c["muted"])
-                self.status_label.config(bg=c["bg"], fg=c["status"])
-            else:
-                style.theme_use(self._orig_theme)
-                self.root.configure(bg="SystemButtonFace")
-                self.root.option_add("*TCombobox*Listbox.background", "SystemWindow")
-                self.root.option_add("*TCombobox*Listbox.foreground", "SystemWindowText")
-                self.root.option_add("*TCombobox*Listbox.selectBackground", "SystemHighlight")
-                self.root.option_add("*TCombobox*Listbox.selectForeground", "SystemHighlightText")
-                self.progress_label.config(bg="SystemButtonFace", fg="#555555")
-                self.status_label.config(bg="SystemButtonFace", fg="#333333")
+            # индикатор чекбоксов: свой элемент (заполненный квадратик
+            # вместо крестика clam). Элементы ttk регистрируются в ТЕКУЩЕЙ
+            # теме, поэтому создаются здесь — уже под clam, один раз.
+            if not hasattr(self, "_check_layout_clam"):
+                self._check_layout_clam = style.layout("TCheckbutton")
+            if not getattr(self, "_check_elems_done", False):
+                self._check_imgs = {}
+                for name, is_dark in (("light", False), ("dark", True)):
+                    imgs = _check_indicator_images(is_dark)
+                    self._check_imgs[name] = imgs
+                    elem = "Givideo.check.dark" if is_dark else "Givideo.check.light"
+                    style.element_create(
+                        elem, "image", imgs["off"],
+                        ("selected disabled", imgs["on_dis"]),
+                        ("disabled", imgs["off_dis"]),
+                        ("selected", imgs["on"]))
+                self._check_elems_done = True
+            elem = "Givideo.check.dark" if dark else "Givideo.check.light"
+            style.layout("TCheckbutton",
+                         _subst_indicator(self._check_layout_clam, elem))
+            style.configure(".", background=c["bg"], foreground=c["fg"],
+                            fieldbackground=c["field_bg"])
+            style.configure("TFrame", background=c["bg"])
+            style.configure("TLabel", background=c["bg"], foreground=c["fg"])
+            style.configure("TButton", background=c["button_bg"], foreground=c["button_fg"])
+            style.map("TButton",
+                      background=[("pressed", c["button_active"]),
+                                  ("active", c["button_active"])],
+                      foreground=[("disabled", "#888888")])
+            style.configure("TEntry", fieldbackground=c["field_bg"], foreground=c["field_fg"])
+            style.configure("TCombobox", fieldbackground=c["field_bg"],
+                            foreground=c["field_fg"], background=c["button_bg"],
+                            arrowcolor=c["fg"])
+            style.map("TCombobox",
+                      fieldbackground=[("readonly", c["field_bg"])],
+                      foreground=[("readonly", c["field_fg"])])
+            style.configure("TCheckbutton", background=c["bg"], foreground=c["fg"])
+            style.map("TCheckbutton", background=[("active", c["bg"])])
+            style.configure("Horizontal.TProgressbar", background=c["accent"],
+                            troughcolor=c["trough"], bordercolor=c["bg"],
+                            lightcolor=c["accent"], darkcolor=c["accent"])
+            self.root.configure(bg=c["bg"])
+            self.root.option_add("*TCombobox*Listbox.background", c["field_bg"])
+            self.root.option_add("*TCombobox*Listbox.foreground", c["field_fg"])
+            self.root.option_add("*TCombobox*Listbox.selectBackground", c["accent"])
+            self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+            self.progress_label.config(bg=c["bg"], fg=c["muted"])
+            self.status_label.config(bg=c["bg"], fg=c["status"])
 
         def set_progress(self, got, total, speed, eta):
             self._last_progress = (got, total, speed, eta)
@@ -1380,38 +1542,68 @@ def run_gui(test_hook=None):
             self.url_entry.focus_set()
 
         def _toggle_pass_visibility(self):
-            """«Глаз» у поля пароля: показывает/скрывает вводимые символы."""
+            """«Глаз» у поля пароля: показывает/скрывает вводимые символы.
+            Пока прокси выключен (поля неактивны) — ничего не делает."""
+            if not self.proxy_enabled_var.get():
+                return
             self._pass_visible = not getattr(self, "_pass_visible", False)
             self.proxy_pass_entry.config(show="" if self._pass_visible else "*")
             self._update_eye_button()
 
+        def _eye_icons(self, dark):
+            """Четыре значка глаза (открытый/закрытый × активный/приглушённый)
+            под текущую тему — запечённые на цвет кнопки; рисуются один раз
+            и кэшируются. Приглушённые — для выключенного прокси: Tk клеткует
+            изображение на кнопке в состоянии disabled, поэтому вместо
+            выключения кнопки значок просто бледнеет."""
+            cache = getattr(self, "_eye_icon_cache", None)
+            if cache and cache[0] == dark:
+                return cache[1]
+            color = "#e8e8e8" if dark else "#111111"
+            bg = "#3f3f46" if dark else THEME_LIGHT["bg"]
+            dim = _blend_hex(color, bg, 0.55)
+            icons = {"open": _eye_icon_photo(True, color, bg),
+                     "closed": _eye_icon_photo(False, color, bg),
+                     "open_off": _eye_icon_photo(True, dim, bg),
+                     "closed_off": _eye_icon_photo(False, dim, bg)}
+            self._eye_icon_cache = (dark, icons)
+            return icons
+
         def _update_eye_button(self):
-            """Вид кнопки-«глаза»: подсвечена, когда пароль показан."""
+            """Вид кнопки-«глаза»: открытый глаз, когда символы пароля
+            показаны (кнопка немного вдавлена), закрытый — когда звёздочки.
+            Прокси выключен — значок приглушённый, курсор стрелка (кнопка
+            не отключается: Tk клеткует изображения на disabled-кнопках).
+            Без цветовой подсветки."""
             dark = bool(getattr(self, "_dark_on", False))
-            if getattr(self, "_pass_visible", False):
-                bg = "#4a9eff" if dark else "#cfe3ff"
-                fg = "#ffffff" if dark else "#1a3a6b"
-                relief = "sunken"
+            icons = self._eye_icons(dark)
+            visible = bool(getattr(self, "_pass_visible", False))
+            active = bool(self.proxy_enabled_var.get())
+            if active:
+                img = icons["open"] if visible else icons["closed"]
+                relief = "sunken" if visible else "raised"
+                cursor = "hand2"
             else:
-                bg = "#3f3f46" if dark else "SystemButtonFace"
-                fg = "#e8e8e8" if dark else "SystemButtonText"
+                img = icons["open_off"] if visible else icons["closed_off"]
                 relief = "raised"
+                cursor = "arrow"
             try:
-                self.proxy_eye_btn.config(bg=bg, fg=fg, relief=relief,
-                                          activebackground=bg, activeforeground=fg,
-                                          disabledbackground=bg,
-                                          disabledforeground=fg)
+                # фон — только под тему (в тёмной кнопка тёмная), без подсветки
+                bg = "#3f3f46" if dark else THEME_LIGHT["bg"]
+                self.proxy_eye_btn.config(image=img, relief=relief, bg=bg,
+                                          activebackground=bg, cursor=cursor)
             except Exception:
                 pass
 
         def _proxy_toggled(self):
-            """Чекбокс «Использовать» прокси: включает/гасит поля IP/Порт/Логин/Пароль
-            и кнопку-«глаз»."""
+            """Чекбокс «Использовать» прокси: включает/гасит поля IP/Порт/Логин/Пароль.
+            Кнопка-«глаз» не отключается (Tk клеткует изображения на
+            disabled-кнопках) — вместо этого её значок приглушается."""
             st = "normal" if self.proxy_enabled_var.get() else "disabled"
             for w in (self.proxy_ip_entry, self.proxy_port_entry,
-                      self.proxy_login_entry, self.proxy_pass_entry,
-                      self.proxy_eye_btn):
+                      self.proxy_login_entry, self.proxy_pass_entry):
                 w.config(state=st)
+            self._update_eye_button()
 
         def _proxy_find_toggled(self):
             """Чекбокс «найти бесплатный»: при включении в фоне ищем живой

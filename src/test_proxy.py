@@ -41,23 +41,28 @@ if got != "socks5://user%40x:p%3Ass@1.2.3.4:1080":
 def hook(root, a):
     st = lambda w: str(w.cget("state"))
 
-    # старт: чекбокс выключен, поля погашены
+    # старт: чекбокс выключен, поля погашены; глаз — приглушённый
+    # (кнопка НЕ disabled: Tk клеткует изображения на disabled-кнопках)
     if a.proxy_enabled_var.get() is not False:
         failures.append("старт: чекбокс прокси включён")
     for name, w in (("IP", a.proxy_ip_entry), ("Порт", a.proxy_port_entry),
-                    ("Логин", a.proxy_login_entry), ("Пароль", a.proxy_pass_entry),
-                    ("Глаз", a.proxy_eye_btn)):
+                    ("Логин", a.proxy_login_entry), ("Пароль", a.proxy_pass_entry)):
         if st(w) != "disabled":
             failures.append(f"старт: поле {name}={st(w)}")
+    if str(a.proxy_eye_btn.cget("cursor")) != "arrow":
+        failures.append("старт: глаз cursor=%r, ожидалась arrow"
+                        % a.proxy_eye_btn.cget("cursor"))
 
-    # включаем чекбокс — поля активны
+    # включаем чекбокс — поля активны, глаз — со «рукой»
     a.proxy_enabled_var.set(True)
     a._proxy_toggled()
     for name, w in (("IP", a.proxy_ip_entry), ("Порт", a.proxy_port_entry),
-                    ("Логин", a.proxy_login_entry), ("Пароль", a.proxy_pass_entry),
-                    ("Глаз", a.proxy_eye_btn)):
+                    ("Логин", a.proxy_login_entry), ("Пароль", a.proxy_pass_entry)):
         if st(w) != "normal":
             failures.append(f"включён: поле {name}={st(w)}")
+    if str(a.proxy_eye_btn.cget("cursor")) != "hand2":
+        failures.append("включён: глаз cursor=%r, ожидалась hand2"
+                        % a.proxy_eye_btn.cget("cursor"))
 
     # глаз: показ/скрытие пароля
     a.proxy_pass_var.set("secret")
