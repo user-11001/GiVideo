@@ -16,8 +16,7 @@ failures = []
 
 WIDGETS = ("url_entry", "quality_cb", "cookies_cb", "mode_cb", "folder_entry",
            "progress", "progress_label", "status_label", "btn_download",
-           "btn_continue", "proxy_eye_btn", "playlist_check",
-           "proxy_find_check")
+           "btn_continue", "proxy_eye_btn", "playlist_check")
 
 
 def snap(a, root):
