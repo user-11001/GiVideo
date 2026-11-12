@@ -23,7 +23,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "3.2"
+APP_VERSION = "4.0"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -825,6 +825,111 @@ def _build_proxy_url(enabled, ip, port, login, password):
     return f"socks5://{auth}{ip}:{port}", None
 
 
+# --- расшифровка речи (faster-whisper, локально и офлайн) ---------------------
+
+_STT_MODEL_SIZES = {"fast": "tiny", "base": "base", "small": "small"}
+_STT_MODELS = {}
+
+
+def _stt_log(msg):
+    """Диагностический журнал расшифровки (%TEMP%\\givideo_stt.log) —
+    помогает найти место сбоя, если он повторится."""
+    try:
+        p = os.path.join(tempfile.gettempdir(), "givideo_stt.log")
+        if os.path.exists(p) and os.path.getsize(p) > 300 * 1024:
+            os.remove(p)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
+
+
+def _stt_get_model(size):
+    """Загружает модель распознавания (кэшируется на всю сессию).
+    При первом использовании размер скачивается с HuggingFace."""
+    if size not in _STT_MODELS:
+        from faster_whisper import WhisperModel
+        _STT_MODELS[size] = WhisperModel(size, device="cpu", compute_type="int8")
+    return _STT_MODELS[size]
+
+
+def _download_model_with_progress(model_size, on_progress):
+    """Готовит модель: сначала кэш БЕЗ СЕТИ (мгновенно, если скачана
+    ранее), при отсутствии — скачивание с процентами. WhisperModel при
+    первом использовании качает её же, но молча — из-за этого программа
+    выглядела зависшей; а сетевая проверка обновления могла зависнуть
+    даже при уже скачанной модели."""
+    import time as _t
+    from huggingface_hub import snapshot_download
+    from tqdm import tqdm
+    state = {"t": 0.0}
+
+    class _ProgressTqdm(tqdm):
+        def update(self, n=1):
+            super().update(n)
+            now = _t.time()
+            if self.total and now - state["t"] > 0.5:
+                state["t"] = now
+                on_progress(int(self.n / self.total * 100))
+
+    repo = "Systran/faster-whisper-" + model_size
+    try:
+        snapshot_download(repo_id=repo, tqdm_class=_ProgressTqdm,
+                          local_files_only=True)
+        return
+    except Exception:
+        pass
+    snapshot_download(repo_id=repo, tqdm_class=_ProgressTqdm)
+
+
+def _fmt_stt_time(t):
+    """0:00 / 1:05 / 1:02:03."""
+    t = int(t)
+    if t >= 3600:
+        return "%d:%02d:%02d" % (t // 3600, t % 3600 // 60, t % 60)
+    return "%d:%02d" % (t // 60, t % 60)
+
+
+def _stt_buckets(words):
+    """Слова [(начало, конец, текст)] → [(сек_окна, текст)] с окнами по
+    10 секунд: слово попадает в окно, на котором оно началось; окна
+    без слов пропускаются."""
+    buckets = {}
+    for start, _end, word in words:
+        buckets.setdefault(int(start // 10) * 10, []).append(word.strip())
+    return [(t, " ".join(buckets[t])) for t in sorted(buckets)]
+
+
+def _write_transcript_txt(path, buckets):
+    """Записывает расшифровку в TXT (открывается Блокнотом): строка-таймкод,
+    ниже — слова этого окна по 10 секунд. UTF-8 с BOM, переводы строк
+    Windows — для максимальной совместимости."""
+    lines = []
+    for sec, text in buckets:
+        lines.append(_fmt_stt_time(sec))
+        lines.append(text)
+    with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write("\r\n".join(lines) + "\r\n")
+    return path
+
+
+def _rename_dir(cur_dir, desired_base):
+    """Переименовывает папку ролика по реальному названию (при конфликте
+    — уникальное имя). Возвращает итоговый путь."""
+    if not os.path.isdir(cur_dir):
+        return cur_dir
+    cur_name = os.path.basename(cur_dir)
+    desired = _safe_filename(desired_base)
+    if cur_name == desired:
+        return cur_dir
+    new_dir = _unique_dir(os.path.join(os.path.dirname(cur_dir), desired))
+    try:
+        os.rename(cur_dir, new_dir)
+        return new_dir
+    except Exception:
+        return cur_dir
+
+
 def _check_indicator_images(dark, size=13):
     """Картинки индикатора ttk.Checkbutton: пустой квадрат и квадрат с
     заполненным квадратиком внутри (вместо крестика движка clam).
@@ -1093,6 +1198,9 @@ def run_gui(test_hook=None):
             self._can_continue = False
             self.playlist = None
             self._last_pl_dir = None
+            self._last_out_dir = None
+            self.stt_var = tk.BooleanVar(value=False)
+            self.stt_model_var = tk.StringVar(value="Обычная (142 МБ)")
             self._pass_visible = False
             self._dark_on = False
             self.proxy_enabled_var = tk.BooleanVar(value=False)
@@ -1103,7 +1211,7 @@ def run_gui(test_hook=None):
             self.style = ttk.Style(self.root)
 
             root.title(APP_TITLE)
-            root.minsize(620, 590)
+            root.minsize(620, 620)
             icon = os.path.join(_bundled_dir(), "assets", "icon.ico")
             if os.path.isfile(icon):
                 try:
@@ -1199,6 +1307,19 @@ def run_gui(test_hook=None):
             self.cookies_var = tk.StringVar(value="не использовать")
             self.cookies_cb = ttk.Combobox(frm, textvariable=self.cookies_var, state="readonly", width=30)
             self.cookies_cb.grid(row=10, column=0, columnspan=3, sticky="ew", padx=12)
+
+            # --- расшифровка речи (необязательно) — TXT рядом с медиафайлом
+            srow = ttk.Frame(frm)
+            srow.grid(row=11, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
+            self.stt_check = ttk.Checkbutton(srow, text="Расшифровка речи (TXT)",
+                                             variable=self.stt_var,
+                                             command=self._stt_toggled)
+            self.stt_check.pack(side="left")
+            ttk.Label(srow, text="Модель:").pack(side="left", padx=(14, 4))
+            self.stt_model_cb = ttk.Combobox(
+                srow, textvariable=self.stt_model_var, state="disabled", width=16,
+                values=["Быстрая (75 МБ)", "Обычная (142 МБ)", "Точная (483 МБ)"])
+            self.stt_model_cb.pack(side="left")
             browser_labels = {"edge": "Edge", "chrome": "Chrome", "firefox": "Firefox",
                               "yandex": "Яндекс Браузер", "brave": "Brave",
                               "vivaldi": "Vivaldi", "opera": "Opera"}
@@ -1207,7 +1328,7 @@ def run_gui(test_hook=None):
 
             # --- свой прокси (необязательно, SOCKS5) — всё в одной строке
             prow = ttk.Frame(frm)
-            prow.grid(row=11, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
+            prow.grid(row=12, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
             ttk.Label(prow, text="Прокси:").pack(side="left")
             self.proxy_enabled_var = tk.BooleanVar(value=False)
             self.proxy_check = ttk.Checkbutton(prow, text="Использовать",
@@ -1242,9 +1363,9 @@ def run_gui(test_hook=None):
             self._update_eye_button()  # значок: приглушённый закрытый глаз
 
             # --- папка
-            ttk.Label(frm, text="Папка для сохранения:").grid(row=12, column=0, sticky="w", **pad)
+            ttk.Label(frm, text="Папка для сохранения:").grid(row=13, column=0, sticky="w", **pad)
             row5 = ttk.Frame(frm)
-            row5.grid(row=13, column=0, columnspan=3, sticky="ew", padx=12)
+            row5.grid(row=14, column=0, columnspan=3, sticky="ew", padx=12)
             row5.columnconfigure(0, weight=1)
             self.folder_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
             self.folder_entry = ttk.Entry(row5, textvariable=self.folder_var)
@@ -1253,19 +1374,19 @@ def run_gui(test_hook=None):
 
             # --- прогресс
             self.progress = ttk.Progressbar(frm, mode="determinate", maximum=1000)
-            self.progress.grid(row=14, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
+            self.progress.grid(row=15, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
             self.progress_label = tk.Label(frm, text="", anchor="w", fg="#555555")
-            self.progress_label.grid(row=15, column=0, columnspan=3, sticky="ew", padx=12)
+            self.progress_label.grid(row=16, column=0, columnspan=3, sticky="ew", padx=12)
 
             # --- статус
             self.status_var = tk.StringVar(value="Вставьте ссылку и нажмите «Найти видео».")
             self.status_label = tk.Label(frm, textvariable=self.status_var, anchor="w",
                                          justify="left", wraplength=580, fg="#333333")
-            self.status_label.grid(row=16, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
+            self.status_label.grid(row=17, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
 
             # --- кнопки
             row10 = ttk.Frame(frm)
-            row10.grid(row=17, column=0, columnspan=3, pady=(4, 0))
+            row10.grid(row=18, column=0, columnspan=3, pady=(4, 0))
             self.btn_download = ttk.Button(row10, text="Скачать", command=self.start_download, state="disabled")
             self.btn_download.grid(row=0, column=0, ipadx=20, padx=6)
             self.btn_cancel = ttk.Button(row10, text="Отмена", command=self.cancel, state="disabled")
@@ -1278,7 +1399,7 @@ def run_gui(test_hook=None):
 
             # --- тема
             theme_row = ttk.Frame(frm)
-            theme_row.grid(row=18, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
+            theme_row.grid(row=19, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
             ttk.Label(theme_row, text="Тёмная тема:").grid(row=0, column=0)
             self.dark_var = tk.BooleanVar(value=False)
             ttk.Checkbutton(theme_row, variable=self.dark_var,
@@ -1497,6 +1618,148 @@ def run_gui(test_hook=None):
                 w.config(state=st)
             self._update_eye_button()
 
+        def _stt_toggled(self):
+            """Чекбокс «Расшифровка речи»: выбор модели активен только
+            при включённой галочке."""
+            self.stt_model_cb.config(
+                state="readonly" if self.stt_var.get() else "disabled")
+
+        def _stt_model_key(self):
+            """Ключ модели из выпадающего списка (fast/base/small)."""
+            return {"Быстрая (75 МБ)": "fast", "Обычная (142 МБ)": "base",
+                    "Точная (483 МБ)": "small"}.get(self.stt_model_var.get(),
+                                                    "base")
+
+        def _stt_for_media(self, path, model_key):
+            """Расшифровка в рабочем потоке программы: модель скачивается
+            с процентами (со защитой от остановки сети), ход распознавания
+            виден в статусе, «Отмена» останавливает в любой момент.
+            Возвращает путь TXT или None."""
+            model_size = _STT_MODEL_SIZES.get(model_key, "base")
+            out_d = os.path.dirname(path) or "."
+            base = _safe_filename(self._video_title) + " (расшифровка)"
+            txt = os.path.join(out_d, _unique_base(out_d, base, "txt") + ".txt")
+
+            state = {"t": 0.0}
+
+            def show(text, force=False):
+                now = time.time()
+                if force or now - state["t"] > 2.5:
+                    state["t"] = now
+                    _stt_log(text)
+                    self.ui(lambda m=text: self.set_status(m))
+
+            def fail(why):
+                _stt_log("не удалось: " + why)
+                self._stt_error = why
+                show("Расшифровка речи не удалась — медиафайл сохранён.", True)
+                return None
+
+            self._stt_error = ""
+            _stt_log("начало: %s | модель %s" % (path, model_size))
+            show("Расшифровка речи: загружаю модель распознавания…", True)
+
+            # скачивание модели в отдельном потоке: если сеть остановилась
+            # (данные перестали поступать), watchdog возвращает понятную
+            # ошибку вместо вечного зависания
+            dl = {"pct": -1, "t": time.time(), "err": None, "done": False}
+
+            def _dl_worker():
+                def on_progress(pct):
+                    dl["pct"] = pct
+                    dl["t"] = time.time()
+                try:
+                    _download_model_with_progress(model_size, on_progress)
+                    dl["done"] = True
+                except Exception as e:
+                    dl["err"] = str(e)[:200]
+
+            threading.Thread(target=_dl_worker, daemon=True).start()
+            while not dl["done"]:
+                if self.cancel_flag:
+                    _stt_log("отмена при скачивании модели")
+                    show("Расшифровка отменена — медиафайл сохранён.", True)
+                    return None
+                if time.time() - dl["t"] > 120:
+                    _stt_log("скачивание модели остановилось (нет данных 120 с)")
+                    return fail("загрузка модели остановилась")
+                if dl["pct"] >= 0:
+                    show("Скачиваю модель распознавания: %d%%…" % dl["pct"])
+                else:
+                    show("Расшифровка речи: загружаю модель распознавания…")
+                time.sleep(0.3)
+            if dl["err"]:
+                _stt_log("ошибка скачивания: " + dl["err"])
+                return fail("загрузка модели")
+            _stt_log("модель готова")
+
+            show("Расшифровка речи: распознаю…", True)
+            model = _stt_get_model(model_size)
+
+            # «пульс»: пока идут вычисления (декодирование, VAD, выравни-
+            # вание слов — паузы между сегментами бывают длинными), статус
+            # обновляется каждые 2.5 с — окно не выглядит зависшим
+            t_start = time.time()
+            hb = threading.Event()
+
+            def heartbeat():
+                while not hb.wait(2.5):
+                    show("Расшифровка речи: идёт… (прошло %d с)"
+                         % int(time.time() - t_start), True)
+
+            threading.Thread(target=heartbeat, daemon=True).start()
+
+            # две попытки: сначала с фильтром тишины (отсекает музыку),
+            # если он отфильтровал ВСЮ речь (бывает на стихах под музыку) —
+            # повтор без фильтра
+            words = []
+            for vad in (True, False):
+                if self.cancel_flag:
+                    break
+                try:
+                    segments, info = model.transcribe(path, word_timestamps=True,
+                                                      vad_filter=vad)
+                    for seg in segments:
+                        if self.cancel_flag:
+                            break
+                        for w in seg.words or []:
+                            words.append((w.start, w.end, w.word))
+                        show("Расшифровка речи: %s / %s…" % (
+                            _fmt_stt_time(seg.end or 0),
+                            _fmt_stt_time(info.duration or 0)))
+                except Exception as e:
+                    # сбой попытки не роняет расшифровку: вторая попытка
+                    # (без VAD) не требует модели фильтра тишины
+                    _stt_log("ошибка transcribe (vad=%s): %s"
+                             % (vad, str(e)[:200]))
+                    continue
+                _stt_log("vad=%s: слов %d" % (vad, len(words)))
+                if words:
+                    break
+                if self.cancel_flag:
+                    break
+                show("Расшифровка речи: проверяю без фильтра тишины…", True)
+            hb.set()
+            if self.cancel_flag:
+                _stt_log("отмена при распознавании")
+                show("Расшифровка отменена — медиафайл сохранён.", True)
+                return None
+            _stt_log("распознано слов: %d" % len(words))
+            if not words:
+                # пустой файл не создаём — объясняем пользователю
+                show("Речь не распознана — в ролике нет различимой речи "
+                     "(или она заглушена музыкой).", True)
+                _stt_log("речь не распознана")
+                return None
+            buckets = _stt_buckets(words)
+            try:
+                _write_transcript_txt(txt, buckets)
+            except Exception as e:
+                _stt_log("ошибка записи TXT: " + str(e)[:200])
+                return fail("запись TXT")
+            _stt_log("готово: " + txt)
+            return txt
+
         def _playlist_toggled(self):
             """Галочка «Скачать весь плейлист»: при включении гасим поля
             фрагмента — он применяется только к одиночному видео."""
@@ -1650,7 +1913,9 @@ def run_gui(test_hook=None):
                 self.folder_var.set(os.path.normpath(d))
 
         def open_folder(self):
-            d = self.folder_var.get()
+            # при расшифровке ролик лежит в своей подпапке — открываем её
+            d = (self._last_out_dir if self._last_out_dir
+                 and os.path.isdir(self._last_out_dir) else self.folder_var.get())
             if d and os.path.isdir(d):
                 os.startfile(d)
 
@@ -1817,7 +2082,8 @@ def run_gui(test_hook=None):
                 threading.Thread(target=self._worker_playlist,
                                  args=(self.playlist, opt, pl_dir,
                                        self._selected_browser(), mp3, bitrate, codec,
-                                       active_proxy),
+                                       active_proxy, bool(self.stt_var.get()),
+                                       self._stt_model_key()),
                                  daemon=True).start()
                 return
             opt = next((o for o in self.options if o["label"] == label), self.options[0])
@@ -1856,7 +2122,28 @@ def run_gui(test_hook=None):
                 return
             # уникальное имя: не трогаем уже скачанные файлы — « (1)», « (2)»…
             ext = "mp3" if mp3 else (opt.get("container") or None)
-            out_base = _unique_base(folder, _safe_filename(self._video_title), ext)
+            stt_on = bool(self.stt_var.get())
+            stt_model = self._stt_model_key()
+            if stt_on:
+                # расшифровка: каждое видео — в своей подпапке, рядом TXT.
+                # докачка после сбоя — в той же подпапке; новая загрузка —
+                # свободная подпапка («Название-2», «Название-3»…)
+                if self._can_continue and self._last_out_dir \
+                        and os.path.isdir(self._last_out_dir):
+                    out_dir = self._last_out_dir
+                    out_base = _safe_filename(self._video_title)
+                else:
+                    out_dir = _unique_dir(os.path.join(
+                        folder, _safe_filename(self._video_title)))
+                    os.makedirs(out_dir, exist_ok=True)
+                    self._last_out_dir = out_dir
+                    out_base = _unique_base(out_dir,
+                                            _safe_filename(self._video_title),
+                                            ext)
+            else:
+                out_dir = folder
+                out_base = _unique_base(folder, _safe_filename(self._video_title),
+                                        ext)
             self.cancel_flag = False
             self._dl_is_mp3 = mp3
             self._can_continue = False
@@ -1865,9 +2152,9 @@ def run_gui(test_hook=None):
             self.btn_open.config(state="disabled")
             self.set_status(f"Загрузка ({what})…")
             threading.Thread(target=self._worker_download,
-                             args=(url, opt, folder, self._selected_browser(),
+                             args=(url, opt, out_dir, self._selected_browser(),
                                    mp3, bitrate, embed_cover, out_base, frag,
-                                   active_proxy),
+                                   active_proxy, stt_on, stt_model),
                              daemon=True).start()
 
         def _hook(self, d):
@@ -1890,10 +2177,15 @@ def run_gui(test_hook=None):
             else:
                 self.set_status("Склейка видео и звука через ffmpeg (без потери качества)…")
 
-        def _worker_download(self, url, opt, folder, cookies, mp3=False, bitrate="",
-                             embed_cover=False, out_base="", frag=None, proxy=None):
+        def _worker_download(self, url, opt, out_dir, cookies, mp3=False, bitrate="",
+                             embed_cover=False, out_base="", frag=None, proxy=None,
+                             stt=False, stt_model="base"):
             pass  # заглушка для структуры; ниже — реальная версия
             def pp_hook(d):
+                # «Отмена» прерывает и постобработку (склейку): если ffmpeg
+                # завис, пользователь не остаётся один на один с зависанием
+                if self.cancel_flag:
+                    raise yt_dlp.utils.DownloadCancelled("Отменено пользователем")
                 if d.get("status") == "started" and d.get("postprocessor") == "Merger":
                     self.ui(self._merge_phase)
 
@@ -1901,9 +2193,8 @@ def run_gui(test_hook=None):
                 self.ui(lambda: self.set_status(text))
 
             # фрагмент: полный ролик качаем во временную папку, вырезаем
-            # и удаляем её — в папке пользователя останется только фрагмент
+            # и удаляем её — у пользователя останется только фрагмент
             temp_dir = None
-            out_dir = folder
             if frag:
                 temp_dir = tempfile.mkdtemp(prefix="givideo_frag_")
                 out_dir = temp_dir
@@ -1962,13 +2253,14 @@ def run_gui(test_hook=None):
                         tag = f"фрагмент с {_fmt_tc_file(start)}"
                     else:
                         tag = f"фрагмент по {_fmt_tc_file(end or 0)}"
-                    dst = os.path.join(folder, _unique_base(folder, f"{base} ({tag})", ext) + ext)
+                    dst = os.path.join(out_dir, _unique_base(out_dir, f"{base} ({tag})",
+                                                            ext) + ext)
                     if _cut_fragment(find_ffmpeg(), path, dst, start or 0.0, end, exact):
                         path = dst
-                        self.ui(lambda: self._download_done(path))
                     else:
                         # фолбэк: сохраняем полный ролик, чтобы работа не пропала
-                        full = os.path.join(folder, _unique_base(folder, base, ext) + ext)
+                        full = os.path.join(out_dir, _unique_base(out_dir, base,
+                                                                  ext) + ext)
                         try:
                             shutil.move(path, full)
                             path = full
@@ -1977,8 +2269,11 @@ def run_gui(test_hook=None):
                         self.ui(lambda: self._download_failed(
                             "Не удалось вырезать фрагмент (ffmpeg). "
                             "Сохранён полный ролик:\n" + path))
-                    return
-                self.ui(lambda: self._download_done(path))
+                        return
+                txt = None
+                if stt and path and os.path.isfile(path):
+                    txt = self._stt_for_media(path, stt_model)
+                self.ui(lambda: self._download_done(path, txt, stt))
             except yt_dlp.utils.DownloadCancelled:
                 self.ui(self._download_cancelled)
             except yt_dlp.utils.YoutubeDLError as e:
@@ -1991,7 +2286,7 @@ def run_gui(test_hook=None):
                     shutil.rmtree(temp_dir, ignore_errors=True)
 
         def _worker_playlist(self, playlist, opt, pl_dir, cookies, mp3=False, bitrate="",
-                             codec=None, proxy=None):
+                             codec=None, proxy=None, stt=False, stt_model="base"):
             """Скачивает все видео плейлиста: по одному через run_ydl,
             с докачкой, пропуском готовых и отчётом по ошибкам.
             Папка pl_dir подготовлена в start_download."""
@@ -2015,8 +2310,8 @@ def run_gui(test_hook=None):
                 "concurrent_fragment_downloads": 4,
                 "progress_hooks": [self._hook],
             }
-            if self._active_proxy:
-                base_opts["proxy"] = self._active_proxy
+            if proxy:
+                base_opts["proxy"] = proxy
             if mp3:
                 base_opts["format"] = "bestaudio[format_id*=high]/bestaudio/best"
                 base_opts["postprocessors"] = [
@@ -2024,6 +2319,7 @@ def run_gui(test_hook=None):
                      "preferredquality": bitrate}]
 
             ok = err = skip = 0
+            txt_n = 0
             errors = []
 
             def done(ok_n, err_n, skip_n, cancelled=False):
@@ -2035,6 +2331,8 @@ def run_gui(test_hook=None):
                     parts.append(f"уже были: {skip_n}")
                 if err_n:
                     parts.append(f"с ошибками: {err_n}")
+                if stt and txt_n:
+                    parts.append(f"расшифровок: {txt_n}")
                 head = "Отменено: " if cancelled else "Готово: "
                 tail = ("\n" + "\n".join(errors[:3])) if errors else ""
                 self.set_status(head + ", ".join(parts) + "." + tail)
@@ -2051,11 +2349,19 @@ def run_gui(test_hook=None):
                     continue
                 prefix = f"{idx:02d} - "
                 base = _safe_filename(prefix + title_e)
-                # докачка: готовый файл с таким номером уже есть — пропуск
-                # (.part не считается — он недокачан и будет продолжен)
-                exists = any(f.lower().startswith(prefix.lower())
-                             and not f.lower().endswith(".part")
-                             for f in os.listdir(pl_dir))
+                item_dir = os.path.join(pl_dir, base)
+                if stt:
+                    # расшифровка: каждый ролик в своей подпапке; докачка —
+                    # в ту же подпапку (файл с таким номером уже готов — пропуск)
+                    exists = os.path.isdir(item_dir) and any(
+                        not f.lower().endswith(".part")
+                        for f in os.listdir(item_dir))
+                else:
+                    # докачка: готовый файл с таким номером уже есть — пропуск
+                    # (.part не считается — он недокачан и будет продолжен)
+                    exists = any(f.lower().startswith(prefix.lower())
+                                 and not f.lower().endswith(".part")
+                                 for f in os.listdir(pl_dir))
                 if exists:
                     skip += 1
                     self.ui(lambda i=idx, t=title_e, c=skip, n=total:
@@ -2066,7 +2372,13 @@ def run_gui(test_hook=None):
                 self.ui(self.progress_reset)
                 opts = dict(base_opts)
                 opts["format"] = self._playlist_format_selector(opt.get("height"), codec)
-                opts["outtmpl"] = {"default": os.path.join(pl_dir, base + ".%(ext)s")}
+                if stt:
+                    os.makedirs(item_dir, exist_ok=True)
+                    opts["outtmpl"] = {"default": os.path.join(item_dir,
+                                                               base + ".%(ext)s")}
+                else:
+                    opts["outtmpl"] = {"default": os.path.join(pl_dir,
+                                                               base + ".%(ext)s")}
                 try:
                     v, _cl = run_ydl(url_e, opts, download=True,
                                      clients_hint=self.current_clients,
@@ -2077,7 +2389,15 @@ def run_gui(test_hook=None):
                     cur_path = (v.get("requested_downloads") or [{}])[0].get(
                         "filepath") or ""
                     if cur_path and os.path.isfile(cur_path):
-                        cur_path = _rename_with_index(pl_dir, cur_path, prefix, real_title)
+                        cur_path = _rename_with_index(item_dir if stt else pl_dir,
+                                                      cur_path, prefix, real_title)
+                    if stt:
+                        # подпапка была названа по названию из списка —
+                        # переименовать по настоящему названию ролика
+                        item_dir = _rename_dir(item_dir, prefix + real_title)
+                        if cur_path and os.path.isfile(cur_path):
+                            self._stt_for_media(cur_path, stt_model)
+                            txt_n += 1
                     ok += 1
                 except yt_dlp.utils.DownloadCancelled:
                     self.ui(lambda o=ok, e=err, s=skip: done(o, e, s, cancelled=True))
@@ -2090,7 +2410,7 @@ def run_gui(test_hook=None):
                     errors.append(f"{idx}. {title_e}: {type(e).__name__}")
             self.ui(lambda o=ok, e=err, s=skip: done(o, e, s))
 
-        def _download_done(self, path):
+        def _download_done(self, path, txt=None, stt=False):
             self._can_continue = False
             self.set_busy(False)
             # оставляем финальную строку прогресса «100/100 % · размер / размер»
@@ -2100,7 +2420,16 @@ def run_gui(test_hook=None):
                 self.progress_label.config(text="")
             self.btn_open.config(state="normal")
             if path:
-                self.set_status(f"Готово! Файл сохранён:\n{path}")
+                msg = f"Готово! Файл сохранён:\n{path}"
+                if txt:
+                    msg += f"\nРасшифровка:\n{txt}"
+                elif stt:
+                    # не затираем причину сбоя расшифровки — пользователь
+                    # должен знать, почему файла нет
+                    err = getattr(self, "_stt_error", "")
+                    msg += ("\nРасшифровка не удалась: " + err) if err else \
+                           "\nРасшифровка не удалась."
+                self.set_status(msg)
             else:
                 self.set_status("Готово!")
 
@@ -2155,6 +2484,12 @@ def run_selftest(url=None, log_path=None, out_dir=None, mp3=False):
         check("curl_cffi (имперсонация браузера)", True, curl_cffi.__version__)
     except Exception as e:
         check("curl_cffi (имперсонация браузера)", False, str(e)[:80])
+    try:
+        import faster_whisper
+        check("faster_whisper (распознавание речи)", True,
+              faster_whisper.__version__)
+    except Exception as e:
+        check("faster_whisper (распознавание речи)", False, str(e)[:80])
     ff = find_ffmpeg()
     ff_found = ff != "ffmpeg" or bool(subprocess.run(["where", "ffmpeg"], capture_output=True).returncode == 0)
     check("ffmpeg найден", ff_found, ff)
