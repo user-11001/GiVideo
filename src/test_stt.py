@@ -40,18 +40,18 @@ words2 = [(35.0, 36.0, " привет"), (12.0, 13.0, " пока")]
 check("buckets пустые окна", app._stt_buckets(words2),
       [(10, "пока"), (30, "привет")])
 
-# _write_transcript_txt: формат, кодировка (BOM), переводы строк Windows
+# _write_transcript_txt: чистый текст без таймкодов, кодировка (BOM),
+# переводы строк Windows
 p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_test.txt")
-app._write_transcript_txt(p, [(0, "Добрый вечер, очень рад вас всех видеть и"),
-                              (10, "слышать!")])
+app._write_transcript_txt(p, "Добрый вечер, очень рад вас всех видеть и "
+                             "слышать!")
 raw = io.open(p, "rb").read()
 check("txt BOM (utf-8-sig)", raw.startswith(b"\xef\xbb\xbf"), True)
 check("txt переводы строк Windows", b"\r\n" in raw, True)
 text = raw.decode("utf-8-sig")
-check("txt таймкод 0:00", text.splitlines()[0] == "0:00", True)
-check("txt фраза", "Добрый вечер, очень рад вас всех видеть и" in text, True)
-check("txt таймкод 0:10", "0:10" in text, True)
-check("txt слышать!", "слышать!" in text, True)
+check("txt фраза", "Добрый вечер, очень рад вас всех видеть и слышать!" in text, True)
+check("txt без таймкодов", "0:00" not in text and "0:10" not in text, True)
+check("txt переносы только Windows", "\r" in text and text.replace("\r\n", "").count("\n") == 0, True)
 os.remove(p)
 
 # _html_escape

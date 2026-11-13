@@ -23,7 +23,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "4.2 beta"
+APP_VERSION = "4.2"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -933,16 +933,12 @@ def _stt_buckets(words):
     return [(t, " ".join(buckets[t])) for t in sorted(buckets)]
 
 
-def _write_transcript_txt(path, buckets):
-    """Записывает расшифровку в TXT (открывается Блокнотом): строка-таймкод,
-    ниже — слова этого окна по 10 секунд. UTF-8 с BOM, переводы строк
-    Windows — для максимальной совместимости."""
-    lines = []
-    for sec, text in buckets:
-        lines.append(_fmt_stt_time(sec))
-        lines.append(text)
+def _write_transcript_txt(path, text):
+    """Записывает расшифровку в TXT (открывается Блокнотом): просто текст
+    речи, без таймкодов. UTF-8 с BOM, переводы строк Windows — для
+    максимальной совместимости."""
     with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
-        f.write("\r\n".join(lines) + "\r\n")
+        f.write(text + "\r\n")
     return path
 
 
@@ -1843,9 +1839,10 @@ def run_gui(test_hook=None):
                      "(или она заглушена музыкой).", True)
                 _stt_log("речь не распознана")
                 return None
-            buckets = _stt_buckets(words)
+            buckets = _stt_buckets(words)  # для HTML: окна по 10 секунд
+            text = " ".join(t for _s, t in buckets)  # в TXT — без таймкодов
             try:
-                _write_transcript_txt(txt, buckets)
+                _write_transcript_txt(txt, text)
                 _write_transcript_html(html, buckets, os.path.basename(path),
                                        self._video_title)
             except Exception as e:
