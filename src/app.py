@@ -23,7 +23,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "4.1"
+APP_VERSION = "4.2 beta"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -946,6 +946,54 @@ def _write_transcript_txt(path, buckets):
     return path
 
 
+def _html_escape(s):
+    """Текст → безопасный HTML: экранируются & < > и кавычка."""
+    return (s.replace("&", "&amp;").replace("<", "&lt;")
+             .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _write_transcript_html(path, buckets, media_name, title):
+    """Записывает расшифровку в HTML: встроенный плеер с видеофайлом
+    (лежит в той же папке) и кликабельные таймкоды — нажатие перематывает
+    воспроизведение на это место. UTF-8. Возвращает путь."""
+    import urllib.parse
+    src = urllib.parse.quote(media_name)
+    tag = "audio" if media_name.lower().endswith(
+        (".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus")) else "video"
+    parts = [
+        '<!DOCTYPE html>\n<html lang="ru">\n<head>\n'
+        '<meta charset="utf-8">\n'
+        '<title>' + _html_escape(title) + ' — расшифровка</title>\n'
+        '<style>\n'
+        '  body { font-family: "Segoe UI", Arial, sans-serif; max-width: 860px;\n'
+        '         margin: 0 auto; padding: 16px; color: #1c1e21; background: #fff; }\n'
+        '  h1 { font-size: 20px; margin: 4px 0 12px; }\n'
+        '  h3 { font-size: 16px; margin: 6px 0; }\n'
+        '  video, audio { width: 100%; max-width: 720px; display: block;\n'
+        '                 margin: 10px 0 16px; }\n'
+        '  p.entry { margin: 12px 0; line-height: 1.5; }\n'
+        '  a.tc { color: #1a6ee0; font-weight: 600; text-decoration: none;\n'
+        '         cursor: pointer; }\n'
+        '  a.tc:hover { text-decoration: underline; }\n'
+        '</style>\n</head>\n<body>\n'
+        '<h1>' + _html_escape(title) + '</h1>\n'
+        '<' + tag + ' id="v" controls preload="metadata">'
+        '<source src="' + src + '"></' + tag + '>\n'
+        '<h3>Расшифровка речи (нажмите на таймкод, чтобы перемотать)</h3>\n'
+    ]
+    for sec, text in buckets:
+        parts.append('<p class="entry"><a class="tc" onclick="go(%d)">%s</a>'
+                     ' %s</p>\n' % (sec, _fmt_stt_time(sec), _html_escape(text)))
+    parts.append(
+        '<script>\n'
+        'const v = document.getElementById("v");\n'
+        'function go(t) { try { v.currentTime = t; v.play(); } catch (e) {} }\n'
+        '</script>\n</body>\n</html>\n')
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("".join(parts))
+    return path
+
+
 def _rename_dir(cur_dir, desired_base):
     """Переименовывает папку ролика по реальному названию (при конфликте
     — уникальное имя). Возвращает итоговый путь."""
@@ -1668,11 +1716,12 @@ def run_gui(test_hook=None):
             """Расшифровка в рабочем потоке программы: модель скачивается
             с процентами (со защитой от остановки сети), ход распознавания
             виден в статусе, «Отмена» останавливает в любой момент.
-            Возвращает путь TXT или None."""
+            Возвращает (путь TXT, путь HTML) или None."""
             model_size = _STT_MODEL_SIZES.get(model_key, "small")
             out_d = os.path.dirname(path) or "."
             base = _safe_filename(self._video_title) + " (расшифровка)"
             txt = os.path.join(out_d, _unique_base(out_d, base, "txt") + ".txt")
+            html = os.path.join(out_d, _unique_base(out_d, base, "html") + ".html")
 
             state = {"t": 0.0}
 
@@ -1797,11 +1846,13 @@ def run_gui(test_hook=None):
             buckets = _stt_buckets(words)
             try:
                 _write_transcript_txt(txt, buckets)
+                _write_transcript_html(html, buckets, os.path.basename(path),
+                                       self._video_title)
             except Exception as e:
-                _stt_log("ошибка записи TXT: " + str(e)[:200])
-                return fail("запись TXT")
+                _stt_log("ошибка записи файлов: " + str(e)[:200])
+                return fail("запись файлов")
             _stt_log("готово: " + txt)
-            return txt
+            return txt, html
 
         def _playlist_toggled(self):
             """Галочка «Скачать весь плейлист»: при включении гасим поля
@@ -2313,10 +2364,10 @@ def run_gui(test_hook=None):
                             "Не удалось вырезать фрагмент (ffmpeg). "
                             "Сохранён полный ролик:\n" + path))
                         return
-                txt = None
+                txt = html = None
                 if stt and path and os.path.isfile(path):
-                    txt = self._stt_for_media(path, stt_model)
-                self.ui(lambda: self._download_done(path, txt, stt))
+                    txt, html = self._stt_for_media(path, stt_model)
+                self.ui(lambda: self._download_done(path, txt, html, stt))
             except yt_dlp.utils.DownloadCancelled:
                 self.ui(self._download_cancelled)
             except yt_dlp.utils.YoutubeDLError as e:
@@ -2453,7 +2504,7 @@ def run_gui(test_hook=None):
                     errors.append(f"{idx}. {title_e}: {type(e).__name__}")
             self.ui(lambda o=ok, e=err, s=skip: done(o, e, s))
 
-        def _download_done(self, path, txt=None, stt=False):
+        def _download_done(self, path, txt=None, html=None, stt=False):
             self._can_continue = False
             self.set_busy(False)
             # оставляем финальную строку прогресса «100/100 % · размер / размер»
@@ -2465,7 +2516,9 @@ def run_gui(test_hook=None):
             if path:
                 msg = f"Готово! Файл сохранён:\n{path}"
                 if txt:
-                    msg += f"\nРасшифровка:\n{txt}"
+                    msg += f"\nРасшифровка (TXT):\n{txt}"
+                if html:
+                    msg += f"\nРасшифровка (HTML — откройте в браузере, таймкоды перематывают видео):\n{html}"
                 elif stt:
                     # не затираем причину сбоя расшифровки — пользователь
                     # должен знать, почему файла нет

@@ -54,8 +54,34 @@ check("txt таймкод 0:10", "0:10" in text, True)
 check("txt слышать!", "слышать!" in text, True)
 os.remove(p)
 
+# _html_escape
+check("html escape &<>", app._html_escape("a & <b> \"c\""), "a &amp; &lt;b&gt; &quot;c&quot;")
+check("html escape юникод", app._html_escape("Привет"), "Привет")
+
+# _write_transcript_html: плеер, кликабельные таймкоды, экранирование
+p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_test.html")
+app._write_transcript_html(p, [(0, "Добрый вечер & <друзья>"),
+                               (10, "слышать!")], "видео 1.mp4", "Мой <ролик>")
+h = io.open(p, encoding="utf-8").read()
+check("html doctype+charset", h.startswith('<!DOCTYPE html>') and 'charset="utf-8"' in h, True)
+check("html плеер video", '<video id="v" controls' in h, True)
+import urllib.parse as _up
+check("html src ссылка на видео",
+      '<source src="' + _up.quote("видео 1.mp4") + '">' in h, True)
+check("html кликабельный таймкод", 'onclick="go(10)"' in h and ">0:10</a>" in h, True)
+check("html экранированный текст", "Добрый вечер &amp; &lt;друзья&gt;" in h, True)
+check("html экранированный заголовок", "Мой &lt;ролик&gt;" in h, True)
+check("html функция go", "function go(t)" in h and "v.currentTime = t" in h, True)
+
+# аудиофайл → плеер audio
+app._write_transcript_html(p, [(0, "привет")], "запись.mp3", "Аудио")
+h2 = io.open(p, encoding="utf-8").read()
+check("html плеер audio для mp3", "<audio id=\"v\" controls" in h2, True)
+os.remove(p)
+
 print()
 if failures:
     print("ИТОГ: %d ПРОВАЛОВ: %s" % (len(failures), ", ".join(failures)))
     sys.exit(1)
+print("ИТОГ: все тесты пройдены")
 print("ИТОГ: все тесты пройдены")
