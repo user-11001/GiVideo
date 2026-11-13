@@ -23,7 +23,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "4.0"
+APP_VERSION = "4.1"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -853,6 +853,39 @@ def _stt_get_model(size):
     return _STT_MODELS[size]
 
 
+def _stt_model_cached(size):
+    """Файлы модели уже в кэше HuggingFace (проверка без сети)?"""
+    import glob
+    try:
+        from huggingface_hub import constants
+        base = constants.HF_HUB_CACHE
+    except Exception:
+        base = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+    snap = os.path.join(base, "models--Systran--faster-whisper-" + size, "snapshots")
+    if not os.path.isdir(snap):
+        return False
+    for rev in os.listdir(snap):
+        d = os.path.join(snap, rev)
+        if os.path.isfile(os.path.join(d, "model.bin")) and \
+                os.path.isfile(os.path.join(d, "config.json")) and \
+                os.path.isfile(os.path.join(d, "tokenizer.json")) and \
+                os.path.isfile(os.path.join(d, "vocabulary.txt")):
+            return True
+    return False
+
+
+def _stt_offline():
+    """Переводит HuggingFace в офлайн-режим: кэш уже полон, любые его
+    сетевые проверки (могущие зависнуть) отключаются. Работает и когда
+    константа читается при импорте, и после."""
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    try:
+        from huggingface_hub import constants
+        constants.HF_HUB_OFFLINE = True
+    except Exception:
+        pass
+
+
 def _download_model_with_progress(model_size, on_progress):
     """Готовит модель: сначала кэш БЕЗ СЕТИ (мгновенно, если скачана
     ранее), при отсутствии — скачивание с процентами. WhisperModel при
@@ -1200,7 +1233,7 @@ def run_gui(test_hook=None):
             self._last_pl_dir = None
             self._last_out_dir = None
             self.stt_var = tk.BooleanVar(value=False)
-            self.stt_model_var = tk.StringVar(value="Обычная (142 МБ)")
+            self.stt_model_var = tk.StringVar(value="Точная (483 МБ)")
             self._pass_visible = False
             self._dark_on = False
             self.proxy_enabled_var = tk.BooleanVar(value=False)
@@ -1625,17 +1658,18 @@ def run_gui(test_hook=None):
                 state="readonly" if self.stt_var.get() else "disabled")
 
         def _stt_model_key(self):
-            """Ключ модели из выпадающего списка (fast/base/small)."""
+            """Ключ модели из выпадающего списка (small/base/fast).
+            По умолчанию — «Точная» (small): главное — качество текста."""
             return {"Быстрая (75 МБ)": "fast", "Обычная (142 МБ)": "base",
                     "Точная (483 МБ)": "small"}.get(self.stt_model_var.get(),
-                                                    "base")
+                                                    "small")
 
         def _stt_for_media(self, path, model_key):
             """Расшифровка в рабочем потоке программы: модель скачивается
             с процентами (со защитой от остановки сети), ход распознавания
             виден в статусе, «Отмена» останавливает в любой момент.
             Возвращает путь TXT или None."""
-            model_size = _STT_MODEL_SIZES.get(model_key, "base")
+            model_size = _STT_MODEL_SIZES.get(model_key, "small")
             out_d = os.path.dirname(path) or "."
             base = _safe_filename(self._video_title) + " (расшифровка)"
             txt = os.path.join(out_d, _unique_base(out_d, base, "txt") + ".txt")
@@ -1657,41 +1691,50 @@ def run_gui(test_hook=None):
 
             self._stt_error = ""
             _stt_log("начало: %s | модель %s" % (path, model_size))
-            show("Расшифровка речи: загружаю модель распознавания…", True)
 
-            # скачивание модели в отдельном потоке: если сеть остановилась
-            # (данные перестали поступать), watchdog возвращает понятную
-            # ошибку вместо вечного зависания
-            dl = {"pct": -1, "t": time.time(), "err": None, "done": False}
+            # модель уже в кэше HuggingFace — работаем БЕЗ СЕТИ (сетевые
+            # проверки hf_hub могли зависнуть даже при скачанной модели —
+            # вчерашнее зависание); иначе скачиваем с процентами
+            if _stt_model_cached(model_size):
+                _stt_offline()
+                show("Расшифровка речи: модель готова (офлайн)…", True)
+            else:
+                show("Расшифровка речи: загружаю модель распознавания…", True)
 
-            def _dl_worker():
-                def on_progress(pct):
-                    dl["pct"] = pct
-                    dl["t"] = time.time()
-                try:
-                    _download_model_with_progress(model_size, on_progress)
-                    dl["done"] = True
-                except Exception as e:
-                    dl["err"] = str(e)[:200]
+                # скачивание модели в отдельном потоке: если сеть
+                # остановилась (данные перестали поступать), watchdog
+                # возвращает понятную ошибку вместо вечного зависания
+                dl = {"pct": -1, "t": time.time(), "err": None, "done": False}
 
-            threading.Thread(target=_dl_worker, daemon=True).start()
-            while not dl["done"]:
-                if self.cancel_flag:
-                    _stt_log("отмена при скачивании модели")
-                    show("Расшифровка отменена — медиафайл сохранён.", True)
-                    return None
-                if time.time() - dl["t"] > 120:
-                    _stt_log("скачивание модели остановилось (нет данных 120 с)")
-                    return fail("загрузка модели остановилась")
-                if dl["pct"] >= 0:
-                    show("Скачиваю модель распознавания: %d%%…" % dl["pct"])
-                else:
-                    show("Расшифровка речи: загружаю модель распознавания…")
-                time.sleep(0.3)
-            if dl["err"]:
-                _stt_log("ошибка скачивания: " + dl["err"])
-                return fail("загрузка модели")
-            _stt_log("модель готова")
+                def _dl_worker():
+                    def on_progress(pct):
+                        dl["pct"] = pct
+                        dl["t"] = time.time()
+                    try:
+                        _download_model_with_progress(model_size, on_progress)
+                        dl["done"] = True
+                    except Exception as e:
+                        dl["err"] = str(e)[:200]
+
+                threading.Thread(target=_dl_worker, daemon=True).start()
+                while not dl["done"]:
+                    if self.cancel_flag:
+                        _stt_log("отмена при скачивании модели")
+                        show("Расшифровка отменена — медиафайл сохранён.", True)
+                        return None
+                    if time.time() - dl["t"] > 120:
+                        _stt_log("скачивание модели остановилось (нет данных 120 с)")
+                        return fail("загрузка модели остановилась")
+                    if dl["pct"] >= 0:
+                        show("Скачиваю модель распознавания: %d%%…" % dl["pct"])
+                    else:
+                        show("Расшифровка речи: загружаю модель распознавания…")
+                    time.sleep(0.3)
+                if dl["err"]:
+                    _stt_log("ошибка скачивания: " + dl["err"])
+                    return fail("загрузка модели")
+                _stt_log("модель скачана")
+                _stt_offline()
 
             show("Расшифровка речи: распознаю…", True)
             model = _stt_get_model(model_size)
