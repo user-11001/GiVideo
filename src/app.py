@@ -24,7 +24,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "4.6"
+APP_VERSION = "4.7"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -835,8 +835,11 @@ _STT_MODELS = {}
 
 # язык речи: ключ из выпадающего списка → код языка для faster-whisper
 # (None — модель определяет язык сама по первым секундам)
-_STT_LANG_CODES = {"auto": None, "ru": "ru", "en": "en"}
-_STT_LANG_NAMES = {"ru": "русский", "en": "английский"}
+_STT_LANG_CODES = {"auto": None, "ru": "ru", "en": "en", "zh": "zh", "ja": "ja"}
+_STT_LANG_NAMES = {"ru": "русский", "en": "английский",
+                   "zh": "китайский", "ja": "японский"}
+# языки, в которых слова не разделяются пробелами (китайский и японский)
+_STT_NO_SPACE_LANGS = {"zh", "ja", "yue"}
 
 
 def _stt_log(msg):
@@ -973,14 +976,15 @@ def _fmt_stt_time(t):
     return "%d:%02d" % (t // 60, t % 60)
 
 
-def _stt_buckets(words):
+def _stt_buckets(words, sep=" "):
     """Слова [(начало, конец, текст)] → [(сек_окна, текст)] с окнами по
     10 секунд: слово попадает в окно, на котором оно началось; окна
-    без слов пропускаются."""
+    без слов пропускаются. sep — разделитель слов (для языков без
+    пробелов — китайский, японский — передаётся "")."""
     buckets = {}
     for start, _end, word in words:
         buckets.setdefault(int(start // 10) * 10, []).append(word.strip())
-    return [(t, " ".join(buckets[t])) for t in sorted(buckets)]
+    return [(t, sep.join(buckets[t])) for t in sorted(buckets)]
 
 
 def _write_transcript_txt(path, url, text):
@@ -1540,8 +1544,8 @@ def run_gui(test_hook=None):
             self.stt_model_cb.pack(side="left")
             ttk.Label(srow, text="Язык речи:").pack(side="left", padx=(14, 4))
             self.stt_lang_cb = ttk.Combobox(
-                srow, textvariable=self.stt_lang_var, state="disabled", width=10,
-                values=["Авто", "Русский", "Английский"])
+                srow, textvariable=self.stt_lang_var, state="disabled", width=12,
+                values=["Авто", "Русский", "Английский", "Китайский", "Японский"])
             self.stt_lang_cb.pack(side="left")
             browser_labels = {"edge": "Edge", "chrome": "Chrome", "firefox": "Firefox",
                               "yandex": "Яндекс Браузер", "brave": "Brave",
@@ -1857,10 +1861,11 @@ def run_gui(test_hook=None):
                                                     "small")
 
         def _stt_lang_key(self):
-            """Ключ языка речи из выпадающего списка (auto/ru/en).
+            """Ключ языка речи из выпадающего списка (auto/ru/en/zh/ja).
             По умолчанию «Авто» — язык определяется по самим записям."""
-            return {"Авто": "auto", "Русский": "ru",
-                    "Английский": "en"}.get(self.stt_lang_var.get(), "auto")
+            return {"Авто": "auto", "Русский": "ru", "Английский": "en",
+                    "Китайский": "zh", "Японский": "ja"}.get(
+                self.stt_lang_var.get(), "auto")
 
         def _stt_for_media(self, path, model_key, url="", lang_key="auto"):
             """Расшифровка в рабочем потоке программы: модель скачивается
@@ -2013,8 +2018,13 @@ def run_gui(test_hook=None):
                      "(или она заглушена музыкой).", True)
                 _stt_log("речь не распознана")
                 return None
-            buckets = _stt_buckets(words)  # для HTML: окна по 10 секунд
-            text = " ".join(t for _s, t in buckets)  # в TXT — без таймкодов
+            # язык для сборки текста: явный выбор или определённый самой
+            # моделью (info.language); в языках без пробелов (китайский,
+            # японский) слова склеиваются вплотную
+            final_lang = lang_code or getattr(info, "language", "") or ""
+            sep = "" if final_lang in _STT_NO_SPACE_LANGS else " "
+            buckets = _stt_buckets(words, sep)  # для HTML: окна по 10 секунд
+            text = sep.join(t for _s, t in buckets)  # в TXT — без таймкодов
             try:
                 _write_transcript_txt(txt, url, text)
                 _write_transcript_rtf(rtf, url, text)

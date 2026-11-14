@@ -79,9 +79,25 @@ check("lang auto → None (определяется сама)",
       app._STT_LANG_CODES.get("auto"), None)
 check("lang ru → ru", app._STT_LANG_CODES.get("ru"), "ru")
 check("lang en → en", app._STT_LANG_CODES.get("en"), "en")
+check("lang zh → zh", app._STT_LANG_CODES.get("zh"), "zh")
+check("lang ja → ja", app._STT_LANG_CODES.get("ja"), "ja")
 check("lang неизвестный ключ → безопасный None",
       app._STT_LANG_CODES.get("de"), None)
 check("lang имена для статуса", app._STT_LANG_NAMES.get("en"), "английский")
+check("lang имена для статуса (zh/ja)",
+      (app._STT_LANG_NAMES.get("zh"), app._STT_LANG_NAMES.get("ja")),
+      ("китайский", "японский"))
+check("lang без пробелов: ja/zh/yue",
+      app._STT_NO_SPACE_LANGS == {"ja", "zh", "yue"}, True)
+
+# _stt_buckets: разделитель слов (по умолчанию пробел)
+check("buckets разделитель по умолчанию — пробел",
+      app._stt_buckets([(0.0, 1.0, " привет"), (2.0, 3.0, " мир")]),
+      [(0, "привет мир")])
+check("buckets sep='' — вплотную (японский)",
+      app._stt_buckets([(0.0, 1.0, " こ"), (1.0, 2.0, " ん"), (2.0, 3.0, " に"),
+                        (11.0, 12.0, " ち"), (12.0, 13.0, " は")], sep=""),
+      [(0, "こんに"), (10, "ちは")])
 
 # _rtf_escape: спецсимволы, переводы строк, кириллица — в \u-эскейпы
 check("rtf escape спецсимволы", app._rtf_escape("a\\b{c}d"),
