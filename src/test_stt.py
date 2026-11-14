@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Тесты расшифровки речи: время, buckets, TXT без таймкодов, HTML, модель поставки."""
+"""Тесты расшифровки речи: время, buckets, TXT без таймкодов, HTML, RTF,
+модель поставки."""
 
 import io
 import os
+import re
 import shutil
 import sys
 
@@ -70,6 +72,68 @@ lines = text.replace("\r\n", "\n").split("\n")
 check("txt несколько строк", len(lines) >= 3, True)
 check("txt строки не длиннее 80 символов",
       all(len(l) <= 80 for l in lines if l), True)
+os.remove(p)
+
+# _rtf_escape: спецсимволы, переводы строк, кириллица — в \u-эскейпы
+check("rtf escape спецсимволы", app._rtf_escape("a\\b{c}d"),
+      "a\\\\b\\{c\\}d")
+check("rtf escape перенос строки", app._rtf_escape("раз\nдва"),
+      "\\'f0\\'e0\\'e7\\par \\'e4\\'e2\\'e0")
+check("rtf escape кириллица (cp1251 hex)", app._rtf_escape("Привет"),
+      "\\'cf\\'f0\\'e8\\'e2\\'e5\\'f2")
+check("rtf escape латиница без изменений", app._rtf_escape("abc 123"), "abc 123")
+check("rtf escape символ вне cp1251 → \\u+?",
+      app._rtf_escape("\U0001F600"),
+      "\\u-10179?\\'3f\\u-8704?\\'3f")
+
+# _write_transcript_rtf: тот же текст, что и в TXT (ссылка на видео
+# первой строкой, далее текст без таймкодов по ~80 символов), чистый
+# ASCII (кириллица в \u-эскейпах — открывается в Word на любой локали)
+p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_test.rtf")
+p_txt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_test2.txt")
+url = "https://vkvideo.ru/video-127193987_456239586"
+app._write_transcript_rtf(p, url, long_text)
+app._write_transcript_txt(p_txt, url, long_text)
+raw = io.open(p, "rb").read()
+check("rtf заголовок", raw.startswith(b"{\\rtf1"), True)
+check("rtf закрыт скобкой", raw.rstrip(b"\r\n").endswith(b"}"), True)
+check("rtf чистый ASCII",
+      all(b < 128 for b in raw), True)
+check("rtf кириллица в cp1251-кодах", b"\\'c2" in raw, True)  # «В» = 0xC2
+check("rtf шрифт Calibri", b"Calibri" in raw and b"\\fs22" in raw, True)
+check("rtf нет сырой кириллицы в utf-8",
+      "Видео".encode("utf-8") not in raw, True)
+
+def _rtf_decode(s):
+    """Обратное преобразование для проверки содержимого: \\xhh → символ
+    cp1251, \\uN? → юникод-символ, \\par → перенос строки."""
+    s = re.sub(r"\\'([0-9a-fA-F]{2})",
+               lambda m: bytes([int(m.group(1), 16)]).decode("cp1251"), s)
+    s = re.sub(r"\\u(-?\d+)\s*\?", lambda m: chr(int(m.group(1)) % 65536), s)
+    s = s.replace("\\'3f", "?")
+    s = s.replace("\\par", "\n")
+    return s
+
+dec = _rtf_decode(io.open(p, encoding="ascii", newline="").read())
+dl = [l for l in dec.replace("\r", "").split("\n")
+      if l and not l.startswith("{\\rtf1") and l != "}"]
+check("rtf ссылка первой строкой", dl[0] == "Видео: " + url, True)
+check("rtf фраза", "Добрый вечер, очень рад вас всех видеть и слышать!" in dec, True)
+check("rtf без таймкодов", "0:00" not in dec, True)
+check("rtf строки не длиннее 80 символов",
+      all(len(l) <= 80 for l in dl), True)
+# содержимое совпадает с TXT построчно (то же разбиение текста)
+txt_lines = [l for l in io.open(p_txt, encoding="utf-8-sig",
+                                newline="").read().replace("\r", "").split("\n") if l]
+check("rtf текст совпадает с TXT", dl == txt_lines, True)
+os.remove(p)
+os.remove(p_txt)
+
+# RTF без ссылки — строки «Видео:» нет
+app._write_transcript_rtf(p, "", "Привет, мир!")
+dec2 = _rtf_decode(io.open(p, encoding="ascii").read())
+check("rtf без ссылки: нет строки «Видео:»", "Видео:" not in dec2, True)
+check("rtf без ссылки: текст есть", "Привет, мир!" in dec2, True)
 os.remove(p)
 
 # _write_transcript_html: плеер, кликабельные таймкоды, экранирование,

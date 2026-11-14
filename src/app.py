@@ -24,7 +24,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "4.4"
+APP_VERSION = "4.5"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -989,6 +989,58 @@ def _write_transcript_txt(path, url, text):
     return path
 
 
+def _rtf_escape(s):
+    """Текст → безопасный RTF: спецсимволы \\ { }, переводы строк — в
+    \\par; кириллица и прочие символы cp1251 — в классические \\xhh-коды
+    (это понимают Word, WordPad и LibreOffice на любой локали Windows),
+    редкие символы вне cp1251 — в \\u-эскейпы с подстановкой «?».
+    Файл остаётся чистым ASCII."""
+    out = []
+    for c in s:
+        o = ord(c)
+        if c in "\\{}":
+            out.append("\\" + c)
+        elif o == 10:
+            out.append("\\par ")
+        elif o < 32:
+            out.append(" ")
+        elif o < 128:
+            out.append(c)
+        else:
+            try:
+                out.extend("\\'%02x" % b for b in c.encode("cp1251"))
+            except UnicodeEncodeError:
+                # символа нет в cp1251 — юникод-эскейп с fallback «?»
+                units = ([o] if o <= 0xFFFF else
+                         [(0xD800 + ((o - 0x10000) >> 10)),
+                          (0xDC00 + ((o - 0x10000) & 0x3FF))])
+                for u in units:
+                    out.append("\\u%d?\\'3f" % (u - 0x10000 if u > 0x7FFF else u))
+    return "".join(out)
+
+
+def _write_transcript_rtf(path, url, text):
+    """Записывает расшифровку в RTF — тот же текст, что и в TXT (первая
+    строка — ссылка на видео, далее текст речи без таймкодов строками
+    по ~80 символов). Открывается в Microsoft Word (а также WordPad и
+    LibreOffice) — для тех, кому привычнее читать там, чем в Блокноте.
+    Шрифт Calibri 11 — как обычная страница Word."""
+    wrapped = textwrap.fill(text, width=80)
+    parts = [
+        "{\\rtf1\\ansi\\ansicpg1251\\deff0\\uc1"
+        "{\\fonttbl{\\f0\\fswiss\\fcharset204 Calibri;}}"
+        "\\f0\\fs22\n",
+    ]
+    if url:
+        parts.append(_rtf_escape("Видео: " + url) + "\\par\\par\n")
+    for line in wrapped.split("\n"):
+        parts.append(_rtf_escape(line) + "\\par\n")
+    parts.append("}")
+    with open(path, "w", encoding="ascii", newline="\r\n") as f:
+        f.write("".join(parts))
+    return path
+
+
 def _html_escape(s):
     """Текст → безопасный HTML: экранируются & < > и кавычка."""
     return (s.replace("&", "&amp;").replace("<", "&lt;")
@@ -1436,10 +1488,10 @@ def run_gui(test_hook=None):
             self.cookies_cb = ttk.Combobox(frm, textvariable=self.cookies_var, state="readonly", width=30)
             self.cookies_cb.grid(row=10, column=0, columnspan=3, sticky="ew", padx=12)
 
-            # --- расшифровка речи (необязательно) — TXT рядом с медиафайлом
+            # --- расшифровка речи (необязательно) — TXT/RTF/HTML рядом
             srow = ttk.Frame(frm)
             srow.grid(row=11, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
-            self.stt_check = ttk.Checkbutton(srow, text="Расшифровка речи (TXT)",
+            self.stt_check = ttk.Checkbutton(srow, text="Расшифровка речи",
                                              variable=self.stt_var,
                                              command=self._stt_toggled)
             self.stt_check.pack(side="left")
@@ -1765,11 +1817,12 @@ def run_gui(test_hook=None):
             """Расшифровка в рабочем потоке программы: модель скачивается
             с процентами (со защитой от остановки сети), ход распознавания
             виден в статусе, «Отмена» останавливает в любой момент.
-            Возвращает (путь TXT, путь HTML) или None."""
+            Возвращает (путь TXT, путь HTML, путь RTF) или None."""
             model_size = _STT_MODEL_SIZES.get(model_key, "small")
             out_d = os.path.dirname(path) or "."
             base = _safe_filename(self._video_title) + " (расшифровка)"
             txt = os.path.join(out_d, _unique_base(out_d, base, "txt") + ".txt")
+            rtf = os.path.join(out_d, _unique_base(out_d, base, "rtf") + ".rtf")
             html = os.path.join(out_d, _unique_base(out_d, base, "html") + ".html")
 
             state = {"t": 0.0}
@@ -1900,13 +1953,14 @@ def run_gui(test_hook=None):
             text = " ".join(t for _s, t in buckets)  # в TXT — без таймкодов
             try:
                 _write_transcript_txt(txt, url, text)
+                _write_transcript_rtf(rtf, url, text)
                 _write_transcript_html(html, buckets, os.path.basename(path),
                                        self._video_title, url)
             except Exception as e:
                 _stt_log("ошибка записи файлов: " + str(e)[:200])
                 return fail("запись файлов")
             _stt_log("готово: " + txt)
-            return txt, html
+            return txt, html, rtf
 
         def _playlist_toggled(self):
             """Галочка «Скачать весь плейлист»: при включении гасим поля
@@ -2418,10 +2472,10 @@ def run_gui(test_hook=None):
                             "Не удалось вырезать фрагмент (ffmpeg). "
                             "Сохранён полный ролик:\n" + path))
                         return
-                txt = html = None
+                txt = html = rtf = None
                 if stt and path and os.path.isfile(path):
-                    txt, html = self._stt_for_media(path, stt_model, url)
-                self.ui(lambda: self._download_done(path, txt, html, stt))
+                    txt, html, rtf = self._stt_for_media(path, stt_model, url)
+                self.ui(lambda: self._download_done(path, txt, html, rtf, stt))
             except yt_dlp.utils.DownloadCancelled:
                 self.ui(self._download_cancelled)
             except yt_dlp.utils.YoutubeDLError as e:
@@ -2558,7 +2612,7 @@ def run_gui(test_hook=None):
                     errors.append(f"{idx}. {title_e}: {type(e).__name__}")
             self.ui(lambda o=ok, e=err, s=skip: done(o, e, s))
 
-        def _download_done(self, path, txt=None, html=None, stt=False):
+        def _download_done(self, path, txt=None, html=None, rtf=None, stt=False):
             self._can_continue = False
             self.set_busy(False)
             # оставляем финальную строку прогресса «100/100 % · размер / размер»
@@ -2571,6 +2625,8 @@ def run_gui(test_hook=None):
                 msg = f"Готово! Файл сохранён:\n{path}"
                 if txt:
                     msg += f"\nРасшифровка (TXT):\n{txt}"
+                if rtf:
+                    msg += f"\nРасшифровка (RTF — откройте в Microsoft Word):\n{rtf}"
                 if html:
                     msg += f"\nРасшифровка (HTML — откройте в браузере, таймкоды перематывают видео):\n{html}"
                 elif stt:
