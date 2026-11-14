@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Тесты расшифровки речи: время, buckets по 10 секундам, запись TXT."""
+"""Тесты расшифровки речи: время, buckets, TXT без таймкодов, HTML, модель поставки."""
 
 import io
 import os
+import shutil
 import sys
 
+sys.stdout.reconfigure(errors="replace")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import app  # noqa: E402
 
@@ -40,30 +42,38 @@ words2 = [(35.0, 36.0, " привет"), (12.0, 13.0, " пока")]
 check("buckets пустые окна", app._stt_buckets(words2),
       [(10, "пока"), (30, "привет")])
 
-# _write_transcript_txt: чистый текст без таймкодов, кодировка (BOM),
-# переводы строк Windows
+# _html_escape
+check("html escape &<>", app._html_escape("a & <b> \"c\""),
+      "a &amp; &lt;b&gt; &quot;c&quot;")
+check("html escape юникод", app._html_escape("Привет"), "Привет")
+
+# _write_transcript_txt: чистый текст без таймкодов, читаемые строки
+# (разбивка по ~80 символов), кодировка (BOM), переводы строк Windows
 p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_test.txt")
-app._write_transcript_txt(p, "Добрый вечер, очень рад вас всех видеть и "
-                             "слышать!")
+long_text = ("Добрый вечер, очень рад вас всех видеть и слышать! Сегодня мы "
+             "поговорим о том, как расшифровать речь из видео. Каждые десять "
+             "секунд мы будем отмечать таймкод и слова, которые прозвучали.")
+app._write_transcript_txt(p, long_text)
 raw = io.open(p, "rb").read()
 check("txt BOM (utf-8-sig)", raw.startswith(b"\xef\xbb\xbf"), True)
 check("txt переводы строк Windows", b"\r\n" in raw, True)
 text = raw.decode("utf-8-sig")
 check("txt фраза", "Добрый вечер, очень рад вас всех видеть и слышать!" in text, True)
 check("txt без таймкодов", "0:00" not in text and "0:10" not in text, True)
-check("txt переносы только Windows", "\r" in text and text.replace("\r\n", "").count("\n") == 0, True)
+check("txt переносы только Windows",
+      "\r" in text and text.replace("\r\n", "").count("\n") == 0, True)
+lines = text.replace("\r\n", "\n").split("\n")
+check("txt несколько строк", len(lines) >= 3, True)
+check("txt строки не длиннее 80 символов",
+      all(len(l) <= 80 for l in lines if l), True)
 os.remove(p)
-
-# _html_escape
-check("html escape &<>", app._html_escape("a & <b> \"c\""), "a &amp; &lt;b&gt; &quot;c&quot;")
-check("html escape юникод", app._html_escape("Привет"), "Привет")
 
 # _write_transcript_html: плеер, кликабельные таймкоды, экранирование
 p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_test.html")
 app._write_transcript_html(p, [(0, "Добрый вечер & <друзья>"),
                                (10, "слышать!")], "видео 1.mp4", "Мой <ролик>")
 h = io.open(p, encoding="utf-8").read()
-check("html doctype+charset", h.startswith('<!DOCTYPE html>') and 'charset="utf-8"' in h, True)
+check("html doctype+charset", h.startswith("<!DOCTYPE html>") and 'charset="utf-8"' in h, True)
 check("html плеер video", '<video id="v" controls' in h, True)
 import urllib.parse as _up
 check("html src ссылка на видео",
@@ -79,9 +89,32 @@ h2 = io.open(p, encoding="utf-8").read()
 check("html плеер audio для mp3", "<audio id=\"v\" controls" in h2, True)
 os.remove(p)
 
+# _stt_local_model_dir: поиск папки модели поставки
+# 1) папка без model.bin → None (подменяем список папок поиска)
+orig_dirs = app._stt_app_dirs
+app._stt_app_dirs = lambda: [os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                          "models")]
+check("local_model_dir: пустая папка → None",
+      app._stt_local_model_dir("small") is None, True)
+# 2) создаём корректную папку модели — теперь находится
+fake = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                    "models", "faster-whisper-small")
+os.makedirs(fake, exist_ok=True)
+io.open(os.path.join(fake, "model.bin"), "wb").write(b"x")
+io.open(os.path.join(fake, "config.json"), "w").write("{}")
+check("local_model_dir найдена (после создания)",
+      os.path.normpath(app._stt_local_model_dir("small") or "") ==
+      os.path.normpath(fake), True)
+shutil.rmtree(os.path.dirname(os.path.abspath(__file__)) and fake,
+              ignore_errors=True)
+app._stt_app_dirs = orig_dirs
+# 3) реальная папка поставки (C:\GiVideo\models) находится
+found = app._stt_local_model_dir("small")
+check("local_model_dir: реальная папка поставки найдена",
+      bool(found) and os.path.isfile(os.path.join(found, "model.bin")), True)
+
 print()
 if failures:
     print("ИТОГ: %d ПРОВАЛОВ: %s" % (len(failures), ", ".join(failures)))
     sys.exit(1)
-print("ИТОГ: все тесты пройдены")
 print("ИТОГ: все тесты пройдены")

@@ -17,3 +17,6 @@ selftest_result.txt
 release_body.json
 asset_rename.json
 .zcode/
+
+# Модель распознавания речи «Точная» (483 МБ); копируется в дистрибутив при сборке
+models/

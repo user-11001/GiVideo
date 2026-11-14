@@ -14,6 +14,7 @@ import socketserver
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import urllib.parse
@@ -23,7 +24,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "4.2"
+APP_VERSION = "4.3"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -846,11 +847,53 @@ def _stt_log(msg):
 
 def _stt_get_model(size):
     """Загружает модель распознавания (кэшируется на всю сессию).
-    При первом использовании размер скачивается с HuggingFace."""
-    if size not in _STT_MODELS:
-        from faster_whisper import WhisperModel
-        _STT_MODELS[size] = WhisperModel(size, device="cpu", compute_type="int8")
-    return _STT_MODELS[size]
+    Порядок: модель из папки поставки models\faster-whisper-<size>
+    (рядом с программой, без сети) → кэш HuggingFace (офлайн) →
+    скачивание (делает вызывающий код — там есть прогресс и «Отмена»)."""
+    if size in _STT_MODELS:
+        return _STT_MODELS[size]
+    from faster_whisper import WhisperModel
+    local = _stt_local_model_dir(size)
+    if local:
+        _stt_log("модель из поставки: " + local)
+        m = WhisperModel(local, device="cpu", compute_type="int8")
+        _STT_MODELS[size] = m
+        return m
+    _stt_offline()  # кэш HF полон — без сетевых проверок
+    _stt_log("модель из кэша HuggingFace (офлайн)")
+    m = WhisperModel(size, device="cpu", compute_type="int8")
+    _STT_MODELS[size] = m
+    return m
+
+
+def _stt_app_dirs():
+    """Папки, где программа ищет встроенные модели (по порядку):
+    рядом с exe (сборка) и в корне проекта (исходники)."""
+    dirs = []
+    if getattr(sys, "frozen", False):
+        dirs.append(os.path.join(os.path.dirname(sys.executable), "models"))
+    try:
+        dirs.append(os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "models"))
+    except Exception:
+        pass
+    try:
+        dirs.append(os.path.join(sys._MEIPASS, "models"))  # noqa: SLF001
+    except Exception:
+        pass
+    return dirs
+
+
+def _stt_local_model_dir(size):
+    """Папка модели, поставляемой вместе с программой, или None.
+    Модель должна содержать model.bin и config.json."""
+    want = "faster-whisper-" + size
+    for d in _stt_app_dirs():
+        p = os.path.join(d, want)
+        if os.path.isfile(os.path.join(p, "model.bin")) and \
+                os.path.isfile(os.path.join(p, "config.json")):
+            return p
+    return None
 
 
 def _stt_model_cached(size):
@@ -934,11 +977,12 @@ def _stt_buckets(words):
 
 
 def _write_transcript_txt(path, text):
-    """Записывает расшифровку в TXT (открывается Блокнотом): просто текст
-    речи, без таймкодов. UTF-8 с BOM, переводы строк Windows — для
-    максимальной совместимости."""
+    """Записывает расшифровку в TXT (открывается Блокнотом): текст,
+    разбитый на читаемые строки по ~80 символов — как страница в Word.
+    UTF-8 с BOM, переводы строк Windows — для максимальной совместимости."""
+    wrapped = textwrap.fill(text, width=80)
     with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
-        f.write(text + "\r\n")
+        f.write(wrapped + "\r\n")
     return path
 
 
@@ -1395,7 +1439,8 @@ def run_gui(test_hook=None):
             ttk.Label(srow, text="Модель:").pack(side="left", padx=(14, 4))
             self.stt_model_cb = ttk.Combobox(
                 srow, textvariable=self.stt_model_var, state="disabled", width=16,
-                values=["Быстрая (75 МБ)", "Обычная (142 МБ)", "Точная (483 МБ)"])
+                values=["Точная (в комплекте)", "Обычная (142 МБ)",
+                        "Быстрая (75 МБ)"])
             self.stt_model_cb.pack(side="left")
             browser_labels = {"edge": "Edge", "chrome": "Chrome", "firefox": "Firefox",
                               "yandex": "Яндекс Браузер", "brave": "Brave",
@@ -1705,6 +1750,7 @@ def run_gui(test_hook=None):
             """Ключ модели из выпадающего списка (small/base/fast).
             По умолчанию — «Точная» (small): главное — качество текста."""
             return {"Быстрая (75 МБ)": "fast", "Обычная (142 МБ)": "base",
+                    "Точная (в комплекте)": "small",
                     "Точная (483 МБ)": "small"}.get(self.stt_model_var.get(),
                                                     "small")
 
@@ -1737,10 +1783,14 @@ def run_gui(test_hook=None):
             self._stt_error = ""
             _stt_log("начало: %s | модель %s" % (path, model_size))
 
-            # модель уже в кэше HuggingFace — работаем БЕЗ СЕТИ (сетевые
-            # проверки hf_hub могли зависнуть даже при скачанной модели —
-            # вчерашнее зависание); иначе скачиваем с процентами
-            if _stt_model_cached(model_size):
+            # модель small поставляется вместе с программой (папка models
+            # рядом с givideo.exe) — загрузка без сети; tiny/base качаются
+            # в кэш HuggingFace при первом использовании (с watchdog при
+            # скачивании и офлайн-режимом для кэша)
+            if _stt_local_model_dir(model_size):
+                show("Расшифровка речи: модель уже в комплекте…", True)
+                _stt_log("модель из поставки")
+            elif _stt_model_cached(model_size):
                 _stt_offline()
                 show("Расшифровка речи: модель готова (офлайн)…", True)
             else:
