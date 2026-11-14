@@ -24,7 +24,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "4.5"
+APP_VERSION = "4.6"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -615,7 +615,9 @@ def _playlist_target_dir(folder, playlist, can_continue, last_dir):
     подпапка, иначе свободная (при конфликте — 'Название-2', 'Название-3'…)."""
     if can_continue and last_dir and os.path.isdir(last_dir):
         return last_dir
-    return _unique_dir(os.path.join(folder, _safe_filename(playlist.get("title") or "")))
+    return _unique_dir(os.path.join(
+        folder, _safe_filename(playlist.get("title") or "",
+                               max_len=_dir_name_cap(folder))))
 
 
 def _rename_with_index(pl_dir, cur_path, prefix, real_title):
@@ -625,7 +627,7 @@ def _rename_with_index(pl_dir, cur_path, prefix, real_title):
     отсутствовать (тогда файл назван по id) — настоящее название берётся
     из yt-dlp после скачивания. Возвращает итоговый путь."""
     ext = os.path.splitext(cur_path)[1].lstrip(".")
-    desired_base = _safe_filename(prefix + real_title)
+    desired_base = _fit_name(_safe_filename(prefix + real_title), pl_dir)
     desired = desired_base + ("." + ext if ext else "")
     if os.path.basename(cur_path).lower() == desired.lower():
         return cur_path  # уже назван правильно
@@ -830,6 +832,11 @@ def _build_proxy_url(enabled, ip, port, login, password):
 
 _STT_MODEL_SIZES = {"fast": "tiny", "base": "base", "small": "small"}
 _STT_MODELS = {}
+
+# язык речи: ключ из выпадающего списка → код языка для faster-whisper
+# (None — модель определяет язык сама по первым секундам)
+_STT_LANG_CODES = {"auto": None, "ru": "ru", "en": "en"}
+_STT_LANG_NAMES = {"ru": "русский", "en": "английский"}
 
 
 def _stt_log(msg):
@@ -1099,7 +1106,8 @@ def _rename_dir(cur_dir, desired_base):
     if not os.path.isdir(cur_dir):
         return cur_dir
     cur_name = os.path.basename(cur_dir)
-    desired = _safe_filename(desired_base)
+    desired = _safe_filename(desired_base,
+                             max_len=_dir_name_cap(os.path.dirname(cur_dir)))
     if cur_name == desired:
         return cur_dir
     new_dir = _unique_dir(os.path.join(os.path.dirname(cur_dir), desired))
@@ -1108,6 +1116,34 @@ def _rename_dir(cur_dir, desired_base):
         return new_dir
     except Exception:
         return cur_dir
+
+
+# Лимит длины пути Windows (MAX_PATH 260): на системах без включённой
+# поддержки длинных путей открытие более длинного пути даёт
+# FileNotFoundError [Errno 2]. У yt-dlp у промежуточных файлов длинные
+# суффиксы — «.<формат-id>.<ext>» (например «.fdash_ondemand-video_low.mp4»)
+# плюс «.part» и «-FragNN.part», поэтому резервируем под них место.
+_PATH_LIMIT = 250
+_PATH_RESERVE = 60
+
+
+def _dir_name_cap(folder):
+    """Предел длины имени подпапки (названа по ролику/плейлисту): внутри
+    неё будет файл с тем же названием — на долю папки отдаём 2/3 бюджета
+    пути, остальное — имени файла."""
+    return max(40, min(180, (_PATH_LIMIT - len(folder) - 1 - _PATH_RESERVE)
+                       * 2 // 3))
+
+
+def _fit_name(base, out_dir, reserve=_PATH_RESERVE, floor=40):
+    """Обрезает базовое имя файла под свободный бюджет пути out_dir —
+    чтобы полный путь с суффиксами yt-dlp гарантированно не превысил
+    лимит Windows MAX_PATH. Не меняет имя, если оно и так короткое."""
+    budget = _PATH_LIMIT - len(out_dir) - 1 - reserve
+    if len(base) <= budget:
+        return base
+    trimmed = base[:max(floor, budget)].rstrip(" .")
+    return trimmed or base[:floor]
 
 
 def _check_indicator_images(dark, size=13):
@@ -1381,6 +1417,7 @@ def run_gui(test_hook=None):
             self._last_out_dir = None
             self.stt_var = tk.BooleanVar(value=False)
             self.stt_model_var = tk.StringVar(value="Точная (в комплекте)")
+            self.stt_lang_var = tk.StringVar(value="Авто")
             self._pass_visible = False
             self._dark_on = False
             self.proxy_enabled_var = tk.BooleanVar(value=False)
@@ -1501,6 +1538,11 @@ def run_gui(test_hook=None):
                 values=["Точная (в комплекте)", "Обычная (142 МБ)",
                         "Быстрая (75 МБ)"])
             self.stt_model_cb.pack(side="left")
+            ttk.Label(srow, text="Язык речи:").pack(side="left", padx=(14, 4))
+            self.stt_lang_cb = ttk.Combobox(
+                srow, textvariable=self.stt_lang_var, state="disabled", width=10,
+                values=["Авто", "Русский", "Английский"])
+            self.stt_lang_cb.pack(side="left")
             browser_labels = {"edge": "Edge", "chrome": "Chrome", "firefox": "Firefox",
                               "yandex": "Яндекс Браузер", "brave": "Brave",
                               "vivaldi": "Vivaldi", "opera": "Opera"}
@@ -1800,10 +1842,11 @@ def run_gui(test_hook=None):
             self._update_eye_button()
 
         def _stt_toggled(self):
-            """Чекбокс «Расшифровка речи»: выбор модели активен только
-            при включённой галочке."""
-            self.stt_model_cb.config(
-                state="readonly" if self.stt_var.get() else "disabled")
+            """Чекбокс «Расшифровка речи»: выбор модели и языка активен
+            только при включённой галочке."""
+            st = "readonly" if self.stt_var.get() else "disabled"
+            self.stt_model_cb.config(state=st)
+            self.stt_lang_cb.config(state=st)
 
         def _stt_model_key(self):
             """Ключ модели из выпадающего списка (small/base/fast).
@@ -1813,14 +1856,23 @@ def run_gui(test_hook=None):
                     "Точная (483 МБ)": "small"}.get(self.stt_model_var.get(),
                                                     "small")
 
-        def _stt_for_media(self, path, model_key, url=""):
+        def _stt_lang_key(self):
+            """Ключ языка речи из выпадающего списка (auto/ru/en).
+            По умолчанию «Авто» — язык определяется по самим записям."""
+            return {"Авто": "auto", "Русский": "ru",
+                    "Английский": "en"}.get(self.stt_lang_var.get(), "auto")
+
+        def _stt_for_media(self, path, model_key, url="", lang_key="auto"):
             """Расшифровка в рабочем потоке программы: модель скачивается
             с процентами (со защитой от остановки сети), ход распознавания
             виден в статусе, «Отмена» останавливает в любой момент.
+            Язык речи: auto (определяется сама), ru или en.
             Возвращает (путь TXT, путь HTML, путь RTF) или None."""
             model_size = _STT_MODEL_SIZES.get(model_key, "small")
+            lang_code = _STT_LANG_CODES.get(lang_key)
             out_d = os.path.dirname(path) or "."
-            base = _safe_filename(self._video_title) + " (расшифровка)"
+            base = _fit_name(_safe_filename(self._video_title), out_d,
+                             reserve=30) + " (расшифровка)"
             txt = os.path.join(out_d, _unique_base(out_d, base, "txt") + ".txt")
             rtf = os.path.join(out_d, _unique_base(out_d, base, "rtf") + ".rtf")
             html = os.path.join(out_d, _unique_base(out_d, base, "html") + ".html")
@@ -1915,11 +1967,23 @@ def run_gui(test_hook=None):
                 if self.cancel_flag:
                     break
                 try:
-                    segments, info = model.transcribe(path, word_timestamps=True,
-                                                      vad_filter=vad)
+                    opts = dict(word_timestamps=True, vad_filter=vad)
+                    if lang_code:
+                        opts["language"] = lang_code
+                    segments, info = model.transcribe(path, **opts)
+                    lang_shown = False
                     for seg in segments:
                         if self.cancel_flag:
                             break
+                        if not lang_shown:
+                            # язык определяется при первом сегменте (генератор)
+                            lang_shown = True
+                            det = getattr(info, "language", "") or "?"
+                            prob = getattr(info, "language_probability", 0.0)
+                            _stt_log("язык: %s (%.2f)" % (det, prob))
+                            if not lang_code and det in _STT_LANG_NAMES:
+                                show("Расшифровка речи: язык — %s" %
+                                     _STT_LANG_NAMES[det], True)
                         for w in seg.words or []:
                             words.append((w.start, w.end, w.word))
                         show("Расшифровка речи: %s / %s…" % (
@@ -2285,7 +2349,8 @@ def run_gui(test_hook=None):
                                  args=(self.playlist, opt, pl_dir,
                                        self._selected_browser(), mp3, bitrate, codec,
                                        active_proxy, bool(self.stt_var.get()),
-                                       self._stt_model_key()),
+                                       self._stt_model_key(),
+                                       self._stt_lang_key()),
                                  daemon=True).start()
                 return
             opt = next((o for o in self.options if o["label"] == label), self.options[0])
@@ -2326,26 +2391,37 @@ def run_gui(test_hook=None):
             ext = "mp3" if mp3 else (opt.get("container") or None)
             stt_on = bool(self.stt_var.get())
             stt_model = self._stt_model_key()
+            stt_lang = self._stt_lang_key()
             if stt_on:
                 # расшифровка: каждое видео — в своей подпапке, рядом TXT.
                 # докачка после сбоя — в той же подпапке; новая загрузка —
-                # свободная подпапка («Название-2», «Название-3»…)
+                # свободная подпапка («Название-2», «Название-3»…).
+                # Подпапка названа по ролику, и файл тоже по ролику —
+                # длинное название кроется по бюджету пути, чтобы путь
+                # с суффиксами yt-dlp (.формат-id.part-FragN.part) не
+                # уперся в лимит Windows 260 (см. _fit_name)
                 if self._can_continue and self._last_out_dir \
                         and os.path.isdir(self._last_out_dir):
                     out_dir = self._last_out_dir
-                    out_base = _safe_filename(self._video_title)
+                    out_base = _fit_name(_safe_filename(self._video_title),
+                                         out_dir)
                 else:
                     out_dir = _unique_dir(os.path.join(
-                        folder, _safe_filename(self._video_title)))
+                        folder,
+                        _safe_filename(self._video_title,
+                                       max_len=_dir_name_cap(folder))))
                     os.makedirs(out_dir, exist_ok=True)
                     self._last_out_dir = out_dir
-                    out_base = _unique_base(out_dir,
-                                            _safe_filename(self._video_title),
-                                            ext)
+                    out_base = _unique_base(
+                        out_dir,
+                        _fit_name(_safe_filename(self._video_title), out_dir),
+                        ext)
             else:
                 out_dir = folder
-                out_base = _unique_base(folder, _safe_filename(self._video_title),
-                                        ext)
+                out_base = _unique_base(
+                    folder,
+                    _fit_name(_safe_filename(self._video_title), folder),
+                    ext)
             self.cancel_flag = False
             self._dl_is_mp3 = mp3
             self._can_continue = False
@@ -2356,7 +2432,7 @@ def run_gui(test_hook=None):
             threading.Thread(target=self._worker_download,
                              args=(url, opt, out_dir, self._selected_browser(),
                                    mp3, bitrate, embed_cover, out_base, frag,
-                                   active_proxy, stt_on, stt_model),
+                                   active_proxy, stt_on, stt_model, stt_lang),
                              daemon=True).start()
 
         def _hook(self, d):
@@ -2381,7 +2457,7 @@ def run_gui(test_hook=None):
 
         def _worker_download(self, url, opt, out_dir, cookies, mp3=False, bitrate="",
                              embed_cover=False, out_base="", frag=None, proxy=None,
-                             stt=False, stt_model="base"):
+                             stt=False, stt_model="base", stt_lang="auto"):
             pass  # заглушка для структуры; ниже — реальная версия
             def pp_hook(d):
                 # «Отмена» прерывает и постобработку (склейку): если ffmpeg
@@ -2448,7 +2524,8 @@ def run_gui(test_hook=None):
                     start, end, exact = frag
                     self.ui(lambda: self.set_status("Вырезаю фрагмент (ffmpeg)…"))
                     ext = os.path.splitext(path)[1] or ".mp4"
-                    base = _safe_filename(self._video_title)
+                    base = _fit_name(_safe_filename(self._video_title),
+                                     out_dir, reserve=45)
                     if start and end:
                         tag = f"фрагмент {_fmt_tc_file(start)}-{_fmt_tc_file(end)}"
                     elif start:
@@ -2474,7 +2551,8 @@ def run_gui(test_hook=None):
                         return
                 txt = html = rtf = None
                 if stt and path and os.path.isfile(path):
-                    txt, html, rtf = self._stt_for_media(path, stt_model, url)
+                    txt, html, rtf = self._stt_for_media(path, stt_model, url,
+                                                         stt_lang)
                 self.ui(lambda: self._download_done(path, txt, html, rtf, stt))
             except yt_dlp.utils.DownloadCancelled:
                 self.ui(self._download_cancelled)
@@ -2488,7 +2566,8 @@ def run_gui(test_hook=None):
                     shutil.rmtree(temp_dir, ignore_errors=True)
 
         def _worker_playlist(self, playlist, opt, pl_dir, cookies, mp3=False, bitrate="",
-                             codec=None, proxy=None, stt=False, stt_model="base"):
+                             codec=None, proxy=None, stt=False, stt_model="base",
+                             stt_lang="auto"):
             """Скачивает все видео плейлиста: по одному через run_ydl,
             с докачкой, пропуском готовых и отчётом по ошибкам.
             Папка pl_dir подготовлена в start_download."""
@@ -2550,7 +2629,8 @@ def run_gui(test_hook=None):
                     errors.append(f"{idx}. {title_e}: нет ссылки")
                     continue
                 prefix = f"{idx:02d} - "
-                base = _safe_filename(prefix + title_e)
+                base = _safe_filename(prefix + title_e,
+                                      max_len=_dir_name_cap(pl_dir))
                 item_dir = os.path.join(pl_dir, base)
                 if stt:
                     # расшифровка: каждый ролик в своей подпапке; докачка —
@@ -2576,11 +2656,14 @@ def run_gui(test_hook=None):
                 opts["format"] = self._playlist_format_selector(opt.get("height"), codec)
                 if stt:
                     os.makedirs(item_dir, exist_ok=True)
+                    fbase = _fit_name(_safe_filename(prefix + title_e),
+                                      item_dir)
                     opts["outtmpl"] = {"default": os.path.join(item_dir,
-                                                               base + ".%(ext)s")}
+                                                               fbase + ".%(ext)s")}
                 else:
+                    fbase = _fit_name(_safe_filename(prefix + title_e), pl_dir)
                     opts["outtmpl"] = {"default": os.path.join(pl_dir,
-                                                               base + ".%(ext)s")}
+                                                               fbase + ".%(ext)s")}
                 try:
                     v, _cl = run_ydl(url_e, opts, download=True,
                                      clients_hint=self.current_clients,
@@ -2598,7 +2681,8 @@ def run_gui(test_hook=None):
                         # переименовать по настоящему названию ролика
                         item_dir = _rename_dir(item_dir, prefix + real_title)
                         if cur_path and os.path.isfile(cur_path):
-                            self._stt_for_media(cur_path, stt_model, url_e)
+                            self._stt_for_media(cur_path, stt_model, url_e,
+                                                stt_lang)
                             txt_n += 1
                     ok += 1
                 except yt_dlp.utils.DownloadCancelled:

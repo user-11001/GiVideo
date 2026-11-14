@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Тесты расшифровки речи: время, buckets, TXT без таймкодов, HTML, RTF,
-модель поставки."""
+язык речи, модель поставки."""
 
 import io
 import os
@@ -73,6 +73,15 @@ check("txt несколько строк", len(lines) >= 3, True)
 check("txt строки не длиннее 80 символов",
       all(len(l) <= 80 for l in lines if l), True)
 os.remove(p)
+
+# язык речи: ключи выпадающего списка → коды faster-whisper
+check("lang auto → None (определяется сама)",
+      app._STT_LANG_CODES.get("auto"), None)
+check("lang ru → ru", app._STT_LANG_CODES.get("ru"), "ru")
+check("lang en → en", app._STT_LANG_CODES.get("en"), "en")
+check("lang неизвестный ключ → безопасный None",
+      app._STT_LANG_CODES.get("de"), None)
+check("lang имена для статуса", app._STT_LANG_NAMES.get("en"), "английский")
 
 # _rtf_escape: спецсимволы, переводы строк, кириллица — в \u-эскейпы
 check("rtf escape спецсимволы", app._rtf_escape("a\\b{c}d"),
