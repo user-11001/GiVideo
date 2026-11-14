@@ -47,17 +47,21 @@ check("html escape &<>", app._html_escape("a & <b> \"c\""),
       "a &amp; &lt;b&gt; &quot;c&quot;")
 check("html escape юникод", app._html_escape("Привет"), "Привет")
 
-# _write_transcript_txt: чистый текст без таймкодов, читаемые строки
-# (разбивка по ~80 символов), кодировка (BOM), переводы строк Windows
+# _write_transcript_txt: ссылка на видео первой строкой, далее чистый
+# текст без таймкодов (разбивка по ~80 символам), кодировка (BOM),
+# переводы строк Windows
 p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_test.txt")
+url = "https://vkvideo.ru/video-127193987_456239586"
 long_text = ("Добрый вечер, очень рад вас всех видеть и слышать! Сегодня мы "
              "поговорим о том, как расшифровать речь из видео. Каждые десять "
              "секунд мы будем отмечать таймкод и слова, которые прозвучали.")
-app._write_transcript_txt(p, long_text)
+app._write_transcript_txt(p, url, long_text)
 raw = io.open(p, "rb").read()
 check("txt BOM (utf-8-sig)", raw.startswith(b"\xef\xbb\xbf"), True)
 check("txt переводы строк Windows", b"\r\n" in raw, True)
 text = raw.decode("utf-8-sig")
+check("txt ссылка первой строкой", text.splitlines()[0] == "Видео: " + url, True)
+check("txt пустая строка после ссылки", text.splitlines()[1] == "", True)
 check("txt фраза", "Добрый вечер, очень рад вас всех видеть и слышать!" in text, True)
 check("txt без таймкодов", "0:00" not in text and "0:10" not in text, True)
 check("txt переносы только Windows",
@@ -68,12 +72,14 @@ check("txt строки не длиннее 80 символов",
       all(len(l) <= 80 for l in lines if l), True)
 os.remove(p)
 
-# _write_transcript_html: плеер, кликабельные таймкоды, экранирование
+# _write_transcript_html: плеер, кликабельные таймкоды, экранирование,
+# ссылка на страницу видео
 p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_test.html")
+url = "https://vkvideo.ru/video-127193987_456239586"
 app._write_transcript_html(p, [(0, "Добрый вечер & <друзья>"),
-                               (10, "слышать!")], "видео 1.mp4", "Мой <ролик>")
+                               (10, "слышать!")], "видео 1.mp4", "Мой <ролик>", url)
 h = io.open(p, encoding="utf-8").read()
-check("html doctype+charset", h.startswith("<!DOCTYPE html>") and 'charset="utf-8"' in h, True)
+check("html doctype+charset", h.startswith('<!DOCTYPE html>') and 'charset="utf-8"' in h, True)
 check("html плеер video", '<video id="v" controls' in h, True)
 import urllib.parse as _up
 check("html src ссылка на видео",
@@ -82,6 +88,7 @@ check("html кликабельный таймкод", 'onclick="go(10)"' in h an
 check("html экранированный текст", "Добрый вечер &amp; &lt;друзья&gt;" in h, True)
 check("html экранированный заголовок", "Мой &lt;ролик&gt;" in h, True)
 check("html функция go", "function go(t)" in h and "v.currentTime = t" in h, True)
+check("html ссылка на видео", 'href="' + url + '"' in h and "Видео:" in h, True)
 
 # аудиофайл → плеер audio
 app._write_transcript_html(p, [(0, "привет")], "запись.mp3", "Аудио")

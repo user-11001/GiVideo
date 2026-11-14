@@ -24,7 +24,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "4.3"
+APP_VERSION = "4.4"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -976,12 +976,15 @@ def _stt_buckets(words):
     return [(t, " ".join(buckets[t])) for t in sorted(buckets)]
 
 
-def _write_transcript_txt(path, text):
-    """Записывает расшифровку в TXT (открывается Блокнотом): текст,
-    разбитый на читаемые строки по ~80 символов — как страница в Word.
-    UTF-8 с BOM, переводы строк Windows — для максимальной совместимости."""
+def _write_transcript_txt(path, url, text):
+    """Записывает расшифровку в TXT (открывается Блокнотом): первая строка —
+    ссылка на видео, далее — текст речи (без таймкодов), разбитый на
+    читаемые строки по ~80 символов — как страница в Word. UTF-8 с BOM,
+    переводы строк Windows — для максимальной совместимости."""
     wrapped = textwrap.fill(text, width=80)
     with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+        if url:
+            f.write("Видео: " + url + "\r\n\r\n")
         f.write(wrapped + "\r\n")
     return path
 
@@ -992,10 +995,11 @@ def _html_escape(s):
              .replace(">", "&gt;").replace('"', "&quot;"))
 
 
-def _write_transcript_html(path, buckets, media_name, title):
+def _write_transcript_html(path, buckets, media_name, title, url=""):
     """Записывает расшифровку в HTML: встроенный плеер с видеофайлом
-    (лежит в той же папке) и кликабельные таймкоды — нажатие перематывает
-    воспроизведение на это место. UTF-8. Возвращает путь."""
+    (лежит в той же папке), кликабельные таймкоды — нажатие перематывает
+    воспроизведение на это место — и ссылка на страницу видео.
+    UTF-8. Возвращает путь."""
     import urllib.parse
     src = urllib.parse.quote(media_name)
     tag = "audio" if media_name.lower().endswith(
@@ -1017,6 +1021,9 @@ def _write_transcript_html(path, buckets, media_name, title):
         '  a.tc:hover { text-decoration: underline; }\n'
         '</style>\n</head>\n<body>\n'
         '<h1>' + _html_escape(title) + '</h1>\n'
+        + ('<p class="src">Видео: <a href="' + _html_escape(url) +
+           '" target="_blank" rel="noopener">' + _html_escape(url) +
+           '</a></p>\n' if url else '') +
         '<' + tag + ' id="v" controls preload="metadata">'
         '<source src="' + src + '"></' + tag + '>\n'
         '<h3>Расшифровка речи (нажмите на таймкод, чтобы перемотать)</h3>\n'
@@ -1321,7 +1328,7 @@ def run_gui(test_hook=None):
             self._last_pl_dir = None
             self._last_out_dir = None
             self.stt_var = tk.BooleanVar(value=False)
-            self.stt_model_var = tk.StringVar(value="Точная (483 МБ)")
+            self.stt_model_var = tk.StringVar(value="Точная (в комплекте)")
             self._pass_visible = False
             self._dark_on = False
             self.proxy_enabled_var = tk.BooleanVar(value=False)
@@ -1754,7 +1761,7 @@ def run_gui(test_hook=None):
                     "Точная (483 МБ)": "small"}.get(self.stt_model_var.get(),
                                                     "small")
 
-        def _stt_for_media(self, path, model_key):
+        def _stt_for_media(self, path, model_key, url=""):
             """Расшифровка в рабочем потоке программы: модель скачивается
             с процентами (со защитой от остановки сети), ход распознавания
             виден в статусе, «Отмена» останавливает в любой момент.
@@ -1892,9 +1899,9 @@ def run_gui(test_hook=None):
             buckets = _stt_buckets(words)  # для HTML: окна по 10 секунд
             text = " ".join(t for _s, t in buckets)  # в TXT — без таймкодов
             try:
-                _write_transcript_txt(txt, text)
+                _write_transcript_txt(txt, url, text)
                 _write_transcript_html(html, buckets, os.path.basename(path),
-                                       self._video_title)
+                                       self._video_title, url)
             except Exception as e:
                 _stt_log("ошибка записи файлов: " + str(e)[:200])
                 return fail("запись файлов")
@@ -2413,7 +2420,7 @@ def run_gui(test_hook=None):
                         return
                 txt = html = None
                 if stt and path and os.path.isfile(path):
-                    txt, html = self._stt_for_media(path, stt_model)
+                    txt, html = self._stt_for_media(path, stt_model, url)
                 self.ui(lambda: self._download_done(path, txt, html, stt))
             except yt_dlp.utils.DownloadCancelled:
                 self.ui(self._download_cancelled)
@@ -2537,7 +2544,7 @@ def run_gui(test_hook=None):
                         # переименовать по настоящему названию ролика
                         item_dir = _rename_dir(item_dir, prefix + real_title)
                         if cur_path and os.path.isfile(cur_path):
-                            self._stt_for_media(cur_path, stt_model)
+                            self._stt_for_media(cur_path, stt_model, url_e)
                             txt_n += 1
                     ok += 1
                 except yt_dlp.utils.DownloadCancelled:
