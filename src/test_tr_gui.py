@@ -59,8 +59,9 @@ def run_test(root, w):
     # ключи модели и языка речи — их вызов start_download'ом при нажатии
     # «Скачать» не должен падать (регрессия v5.0 beta: методы случайно
     # вырезались при правке соседнего блока → «ничего не происходит»)
-    check("stt_model_key существует и возвращает small",
-          w._stt_model_key(), "small")
+    check("stt_model_key: дефолт GigaAM", w._stt_model_key(), "gigaam")
+    w.stt_model_var.set("Whisper Точная (в комплекте)")
+    check("stt_model_key: Whisper Точная", w._stt_model_key(), "small")
     w.stt_lang_var.set("Авто")
     check("stt_lang_key существует и возвращает auto",
           w._stt_lang_key(), "auto")

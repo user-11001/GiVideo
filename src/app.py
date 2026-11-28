@@ -25,7 +25,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "5.0 beta"
+APP_VERSION = "5.1 beta"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -842,6 +842,93 @@ _STT_LANG_NAMES = {"ru": "русский", "en": "английский",
 # языки, в которых слова не разделяются пробелами (китайский и японский)
 _STT_NO_SPACE_LANGS = {"zh", "ja", "yue"}
 
+# --- GigaAM Multilingual-v2 (движок по умолчанию, ru + 20 языков) -----------
+# Пакет gigaam (MIT, salute-developers) вендорен в src/gigaam; веса
+# (1,47 ГБ) скачиваются с CDN Сбера при первом использовании и кэшируются
+# в ~/.cache/gigaam. PyTorch нужен только этому движку.
+_GIGAAM_NAME = "multilingual_v2_rnnt"
+_GIGAAM_CKPT_URL = ("https://cdn.chatwm.opensmodel.sberdevices.ru/"
+                    "GigaAM/multilingual_v2_rnnt.ckpt")
+_GIGAAM_CKPT_SIZE = 1574887968
+_GIGAAM_CKPT_DIR = os.path.join(os.path.expanduser("~"), ".cache", "gigaam")
+_GIGAAM_MODELS = {}
+
+
+def _gigaam_ckpt_path():
+    return os.path.join(_GIGAAM_CKPT_DIR, _GIGAAM_NAME + ".ckpt")
+
+
+def _download_gigaam_ckpt(show):
+    """Скачивает чекпоинт GigaAM (1,47 ГБ) с докачкой и процентами;
+    возвращает путь к нему."""
+    os.makedirs(_GIGAAM_CKPT_DIR, exist_ok=True)
+    dest = _gigaam_ckpt_path()
+    if os.path.isfile(dest) and os.path.getsize(dest) == _GIGAAM_CKPT_SIZE:
+        return dest
+    tmp = dest + ".part"
+    got = os.path.getsize(tmp) if os.path.isfile(tmp) else 0
+    import urllib.request
+    headers = {"Range": "bytes=%d-" % got} if got else {}
+    req = urllib.request.Request(_GIGAAM_CKPT_URL, headers=headers)
+    show("Скачиваю модель GigaAM: %d%%…"
+         % min(int(got * 100 / _GIGAAM_CKPT_SIZE), 100), True)
+    with urllib.request.urlopen(req, timeout=60) as r, \
+            open(tmp, "ab" if got else "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0) + got
+        if total < _GIGAAM_CKPT_SIZE:
+            total = _GIGAAM_CKPT_SIZE
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+            got += len(chunk)
+            show("Скачиваю модель GigaAM: %d%%…"
+                 % min(int(got * 100 / total), 100))
+    if os.path.getsize(tmp) != _GIGAAM_CKPT_SIZE:
+        raise RuntimeError("размер скачанного файла не совпал")
+    os.replace(tmp, dest)
+    return dest
+
+
+def _gigaam_bundled_ckpt():
+    """Чекпоинт GigaAM, поставляемый вместе с программой
+    (models/gigaam/ рядом с exe), или None — тогда модель
+    скачивается в кэш при первом использовании."""
+    for d in _stt_app_dirs():
+        p = os.path.join(d, "gigaam", _GIGAAM_NAME + ".ckpt")
+        if os.path.isfile(p) and os.path.getsize(p) > 100_000_000:
+            return p
+    return None
+
+
+def _run_stt_worker(task_path):
+    """Режим --stt-worker (внутренний, отдельный процесс): torch и модель
+    GigaAM занимают ОЗУ только здесь и полностью освобождаются при
+    выходе — основной процесс остаётся лёгким, и Whisper-фолбэк работает
+    даже на машинах с малой памятью."""
+    out = {"words": None, "error": None}
+    try:
+        with open(task_path, encoding="utf-8") as f:
+            task = json.load(f)
+        import gigaam
+        model = gigaam.load_model(task["ckpt"], download_root=_GIGAAM_CKPT_DIR)
+        audio = gigaam.load_audio(task["audio"])
+        dur = len(audio) / 16000.0
+        if dur <= 30:
+            r = model.transcribe(task["audio"], word_timestamps=True)
+        else:
+            r = model.transcribe_longform(task["audio"], word_timestamps=True)
+        head = r.get("e2e") or next(iter(r.values()))
+        out["words"] = [[w.start, w.end, w.text.strip()]
+                        for w in (head.words or []) if w.text.strip()]
+    except Exception as e:
+        out["error"] = str(e)[:400]
+    with open(task_path + ".result", "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False)
+
+
+
 
 def _stt_log(msg):
     """Диагностический журнал расшифровки (%TEMP%\\givideo_stt.log) —
@@ -1514,7 +1601,7 @@ def run_gui(test_hook=None):
             self._last_pl_dir = None
             self._last_out_dir = None
             self.stt_var = tk.BooleanVar(value=False)
-            self.stt_model_var = tk.StringVar(value="Точная (в комплекте)")
+            self.stt_model_var = tk.StringVar(value="GigaAM (русская SOTA)")
             self.stt_lang_var = tk.StringVar(value="Авто")
             self.tr_var = tk.BooleanVar(value=False)
             self.tr_lang_var = tk.StringVar(value="Русский")
@@ -1634,9 +1721,11 @@ def run_gui(test_hook=None):
             self.stt_check.pack(side="left")
             ttk.Label(srow, text="Модель:").pack(side="left", padx=(14, 4))
             self.stt_model_cb = ttk.Combobox(
-                srow, textvariable=self.stt_model_var, state="disabled", width=16,
-                values=["Точная (в комплекте)", "Обычная (142 МБ)",
-                        "Быстрая (75 МБ)"])
+                srow, textvariable=self.stt_model_var, state="disabled", width=18,
+                values=["GigaAM (русская SOTA)",
+                        "Whisper Точная (в комплекте)",
+                        "Whisper Обычная (142 МБ)",
+                        "Whisper Быстрая (75 МБ)"])
             self.stt_model_cb.pack(side="left")
             ttk.Label(srow, text="Язык речи:").pack(side="left", padx=(14, 4))
             self.stt_lang_cb = ttk.Combobox(
@@ -2014,12 +2103,13 @@ def run_gui(test_hook=None):
             return _TR_LANGS.get(self.tr_lang_var.get(), "ru")
 
         def _stt_model_key(self):
-            """Ключ модели из выпадающего списка (small/base/fast).
-            По умолчанию — «Точная» (small): главное — качество текста."""
-            return {"Быстрая (75 МБ)": "fast", "Обычная (142 МБ)": "base",
-                    "Точная (в комплекте)": "small",
-                    "Точная (483 МБ)": "small"}.get(self.stt_model_var.get(),
-                                                    "small")
+            """Ключ модели из выпадающего списка: gigaam (по умолчанию)
+            или размер whisper (small/base/fast)."""
+            return {"GigaAM (русская SOTA)": "gigaam",
+                    "Whisper Точная (в комплекте)": "small",
+                    "Whisper Обычная (142 МБ)": "base",
+                    "Whisper Быстрая (75 МБ)": "fast"}.get(
+                self.stt_model_var.get(), "gigaam")
 
         def _stt_lang_key(self):
             """Ключ языка речи из выпадающего списка (auto/ru/en/zh/ja).
@@ -2064,14 +2154,26 @@ def run_gui(test_hook=None):
             self._stt_error = ""
             _stt_log("начало: %s | модель %s" % (path, model_size))
 
-            # модель small поставляется вместе с программой (папка models
-            # рядом с givideo.exe) — загрузка без сети; tiny/base качаются
-            # в кэш HuggingFace при первом использовании (с watchdog при
-            # скачивании и офлайн-режимом для кэша)
-            if _stt_local_model_dir(model_size):
+            # гибрид движков: GigaAM — по умолчанию (русский SOTA + 20
+            # языков, быстрее на CPU); whisper — для Китая/Японии (в
+            # GigaAM этих языков нет) и для whisper-моделей
+            engine = "whisper"
+            if model_key == "gigaam":
+                if lang_key in ("zh", "ja"):
+                    show("Китайский/японский — использую Whisper Точная.",
+                         True)
+                else:
+                    engine = "gigaam"
+
+            # модель whisper-small поставляется вместе с программой (папка
+            # models рядом с givideo.exe) — загрузка без сети; tiny/base
+            # качаются в кэш HuggingFace при первом использовании (с
+            # watchdog при скачивании и офлайн-режимом для кэша);
+            # для движка GigaAM этот шаг пропускается целиком
+            if engine == "whisper" and _stt_local_model_dir(model_size):
                 show("Расшифровка речи: модель уже в комплекте…", True)
                 _stt_log("модель из поставки")
-            elif _stt_model_cached(model_size):
+            elif engine == "whisper" and _stt_model_cached(model_size):
                 _stt_offline()
                 show("Расшифровка речи: модель готова (офлайн)…", True)
             else:
@@ -2113,7 +2215,8 @@ def run_gui(test_hook=None):
                 _stt_offline()
 
             show("Расшифровка речи: распознаю…", True)
-            model = _stt_get_model(model_size)
+            if engine == "whisper":
+                model = _stt_get_model(model_size)
 
             # «пульс»: пока идут вычисления (декодирование, VAD, выравни-
             # вание слов — паузы между сегментами бывают длинными), статус
@@ -2128,65 +2231,105 @@ def run_gui(test_hook=None):
 
             threading.Thread(target=heartbeat, daemon=True).start()
 
-            # две попытки: сначала с фильтром тишины (отсекает музыку),
-            # если он отфильтровал ВСЮ речь (бывает на стихах под музыку) —
-            # повтор без фильтра
-            words = []
-            for vad in (True, False):
+            gig_ok = False
+            if engine == "gigaam":
+                # GigaAM: транскрипция целиком (≤30 с) или нарезка через
+                # родной VAD (transcribe_longform) — с метками слов
+                gig_words = self._stt_gigaam(path, show)
+                if gig_words is None:
+                    if self.cancel_flag:
+                        hb.set()
+                        _stt_log("отмена при распознавании")
+                        show("Расшифровка отменена — медиафайл сохранён.",
+                             True)
+                        return None
+                    # GigaAM не удался (нехватка памяти, сеть…) — откат
+                    # на Whisper Точная, она в комплекте
+                    reason = self._stt_error or "сбой"
+                    if "not enough memory" in reason.lower():
+                        reason = "не хватило памяти"
+                    _stt_log("gigaam fallback → whisper: %s" % reason)
+                    show("GigaAM не удалась (%s) — использую Whisper Точная."
+                         % reason[:80], True)
+                elif not gig_words:
+                    hb.set()
+                    _stt_log("gigaam: речь не распознана")
+                    show("Речь не распознана — в ролике нет различимой речи.",
+                         True)
+                    return None
+                elif self.cancel_flag:
+                    hb.set()
+                    _stt_log("отмена при распознавании")
+                    show("Расшифровка отменена — медиафайл сохранён.", True)
+                    return None
+                else:
+                    gig_ok = True
+                    words = gig_words
+                    final_lang = ""
+                    sep = " "
+            if not gig_ok:
+                # Whisper: две попытки — сначала с фильтром тишины
+                # (отсекает музыку), если он отфильтровал ВСЮ речь
+                # (бывает на стихах под музыку) — повтор без фильтра
+                model = _stt_get_model(model_size)
+                words = []
+                for vad in (True, False):
+                    if self.cancel_flag:
+                        break
+                    try:
+                        opts = dict(word_timestamps=True, vad_filter=vad)
+                        if lang_code:
+                            opts["language"] = lang_code
+                        segments, info = model.transcribe(path, **opts)
+                        lang_shown = False
+                        for seg in segments:
+                            if self.cancel_flag:
+                                break
+                            if not lang_shown:
+                                # язык определяется при первом сегменте
+                                lang_shown = True
+                                det = getattr(info, "language", "") or "?"
+                                prob = getattr(info, "language_probability",
+                                               0.0)
+                                _stt_log("язык: %s (%.2f)" % (det, prob))
+                                if not lang_code and det in _STT_LANG_NAMES:
+                                    show("Расшифровка речи: язык — %s" %
+                                         _STT_LANG_NAMES[det], True)
+                            for w in seg.words or []:
+                                words.append((w.start, w.end, w.word))
+                            show("Расшифровка речи: %s / %s…" % (
+                                _fmt_stt_time(seg.end or 0),
+                                _fmt_stt_time(info.duration or 0)))
+                    except Exception as e:
+                        # сбой попытки не роняет расшифровку: вторая попытка
+                        # (без VAD) не требует модели фильтра тишины
+                        _stt_log("ошибка transcribe (vad=%s): %s"
+                                 % (vad, str(e)[:200]))
+                        continue
+                    _stt_log("vad=%s: слов %d" % (vad, len(words)))
+                    if words:
+                        break
+                    if self.cancel_flag:
+                        break
+                    show("Расшифровка речи: проверяю без фильтра тишины…",
+                         True)
+                hb.set()
                 if self.cancel_flag:
-                    break
-                try:
-                    opts = dict(word_timestamps=True, vad_filter=vad)
-                    if lang_code:
-                        opts["language"] = lang_code
-                    segments, info = model.transcribe(path, **opts)
-                    lang_shown = False
-                    for seg in segments:
-                        if self.cancel_flag:
-                            break
-                        if not lang_shown:
-                            # язык определяется при первом сегменте (генератор)
-                            lang_shown = True
-                            det = getattr(info, "language", "") or "?"
-                            prob = getattr(info, "language_probability", 0.0)
-                            _stt_log("язык: %s (%.2f)" % (det, prob))
-                            if not lang_code and det in _STT_LANG_NAMES:
-                                show("Расшифровка речи: язык — %s" %
-                                     _STT_LANG_NAMES[det], True)
-                        for w in seg.words or []:
-                            words.append((w.start, w.end, w.word))
-                        show("Расшифровка речи: %s / %s…" % (
-                            _fmt_stt_time(seg.end or 0),
-                            _fmt_stt_time(info.duration or 0)))
-                except Exception as e:
-                    # сбой попытки не роняет расшифровку: вторая попытка
-                    # (без VAD) не требует модели фильтра тишины
-                    _stt_log("ошибка transcribe (vad=%s): %s"
-                             % (vad, str(e)[:200]))
-                    continue
-                _stt_log("vad=%s: слов %d" % (vad, len(words)))
-                if words:
-                    break
-                if self.cancel_flag:
-                    break
-                show("Расшифровка речи: проверяю без фильтра тишины…", True)
-            hb.set()
-            if self.cancel_flag:
-                _stt_log("отмена при распознавании")
-                show("Расшифровка отменена — медиафайл сохранён.", True)
-                return None
+                    _stt_log("отмена при распознавании")
+                    show("Расшифровка отменена — медиафайл сохранён.", True)
+                    return None
+                if not words:
+                    # пустой файл не создаём — объясняем пользователю
+                    show("Речь не распознана — в ролике нет различимой речи "
+                         "(или она заглушена музыкой).", True)
+                    _stt_log("речь не распознана")
+                    return None
+                # язык для сборки текста: явный выбор или определённый
+                # самой моделью (info.language); в языках без пробелов
+                # (китайский, японский) слова склеиваются вплотную
+                final_lang = lang_code or getattr(info, "language", "") or ""
+                sep = "" if final_lang in _STT_NO_SPACE_LANGS else " "
             _stt_log("распознано слов: %d" % len(words))
-            if not words:
-                # пустой файл не создаём — объясняем пользователю
-                show("Речь не распознана — в ролике нет различимой речи "
-                     "(или она заглушена музыкой).", True)
-                _stt_log("речь не распознана")
-                return None
-            # язык для сборки текста: явный выбор или определённый самой
-            # моделью (info.language); в языках без пробелов (китайский,
-            # японский) слова склеиваются вплотную
-            final_lang = lang_code or getattr(info, "language", "") or ""
-            sep = "" if final_lang in _STT_NO_SPACE_LANGS else " "
             buckets = _stt_buckets(words, sep)  # для HTML: окна по 10 секунд
             text = sep.join(t for _s, t in buckets)  # в TXT — без таймкодов
             try:
@@ -2207,6 +2350,80 @@ def run_gui(test_hook=None):
                     buckets, out_d, os.path.basename(path),
                     final_lang, tr_lang, url, show)
             return txt, html, rtf, tr_paths
+
+        def _stt_gigaam(self, path, show):
+            """Распознавание GigaAM Multilingual-v2 в ОТДЕЛЬНОМ процессе
+            (--stt-worker): torch и модель занимают ОЗУ только в ребёнке
+            и полностью освобождаются при выходе — основной процесс
+            остаётся лёгким, и Whisper-фолбэк не страдает от нехватки
+            памяти. Отмена — мгновенная (terminate процесса).
+            Возвращает список слов [(start, end, текст)] или None
+            (причина — self._stt_error)."""
+            import json as _json
+            try:
+                model_path = _gigaam_bundled_ckpt() or \
+                    _download_gigaam_ckpt(show)
+            except Exception as e:
+                self._stt_error = str(e)[:200]
+                _stt_log("ошибка скачивания gigaam: %s" % self._stt_error)
+                show("Расшифровка речи не удалась — медиафайл сохранён.",
+                     True)
+                return None
+
+            tdir = tempfile.mkdtemp(prefix="givideo_gigaam_")
+            task_path = os.path.join(tdir, "task.json")
+            res_path = task_path + ".result"
+            try:
+                with open(task_path, "w", encoding="utf-8") as f:
+                    _json.dump({"audio": os.path.abspath(path),
+                                "ckpt": model_path}, f, ensure_ascii=False)
+
+                show("Распознавание речи: GigaAM (отдельный процесс)…", True)
+                env = os.environ.copy()
+                extra = os.path.dirname(sys.executable)
+                env["PATH"] = (os.path.join(extra, "_internal")
+                               + os.pathsep + extra + os.pathsep
+                               + env.get("PATH", ""))
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.Popen(
+                    [sys.executable, "--stt-worker", task_path],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=flags, env=env, cwd=tdir)
+                while proc.poll() is None:
+                    if self.cancel_flag:
+                        proc.kill()
+                        _stt_log("gigaam: отменено (процесс завершён)")
+                        show("Расшифровка отменена — медиафайл сохранён.",
+                             True)
+                        return None
+                    time.sleep(0.5)
+                if not os.path.isfile(res_path):
+                    self._stt_error = ("воркер GigaAM завершился без "
+                                       "результата (код %s)" % proc.poll())
+                    _stt_log("ошибка gigaam: %s" % self._stt_error)
+                    show("Расшифровка речи не удалась — медиафайл сохранён.",
+                         True)
+                    return None
+                with open(res_path, encoding="utf-8") as f:
+                    res = _json.load(f)
+                if res.get("error"):
+                    self._stt_error = str(res["error"])[:200]
+                    _stt_log("ошибка gigaam (воркер): %s" % self._stt_error)
+                    show("Расшифровка речи не удалась — медиафайл сохранён.",
+                         True)
+                    return None
+                words = [(w[0], w[1], w[2])
+                         for w in (res.get("words") or []) if w[2]]
+                _stt_log("gigaam: слов %d" % len(words))
+                return words
+            except Exception as e:
+                self._stt_error = str(e)[:200]
+                _stt_log("ошибка gigaam: %s" % self._stt_error)
+                show("Расшифровка речи не удалась — медиафайл сохранён.",
+                     True)
+                return None
+            finally:
+                shutil.rmtree(tdir, ignore_errors=True)
 
         def _translate_transcript(self, buckets, out_d, media_name,
                                   src_lang, tgt_code, url, show):
@@ -3143,4 +3360,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--stt-worker" in sys.argv:
+        # внутренний режим: изолированный процесс распознавания GigaAM
+        # (torch живёт только здесь; аргумент — путь к task.json)
+        _run_stt_worker(sys.argv[sys.argv.index("--stt-worker") + 1])
+        sys.exit(0)
     main()
