@@ -15,7 +15,7 @@ import app  # noqa: E402
 failures = []
 
 WIDGETS = ("url_entry", "quality_cb", "cookies_cb", "mode_cb", "folder_entry",
-           "progress", "progress_label", "status_label", "btn_download",
+           "progress", "progress_label", "status_text", "btn_download",
            "btn_continue", "proxy_eye_btn", "playlist_check")
 
 
@@ -51,8 +51,8 @@ def hook(root, a):
         failures.append("dark: bg=%r" % root.cget("bg"))
     if a.progress_label.cget("fg") != app.THEME_DARK["muted"]:
         failures.append("dark: progress fg=%r" % a.progress_label.cget("fg"))
-    if a.status_label.cget("bg") != app.THEME_DARK["bg"]:
-        failures.append("dark: status bg=%r" % a.status_label.cget("bg"))
+    if a.status_text.cget("bg") != app.THEME_DARK["bg"]:
+        failures.append("dark: status bg=%r" % a.status_text.cget("bg"))
     p1 = snap(a, root)
     if p1 != p0:
         failures.append("dark: геометрия изменилась: %s" % diff(p0, p1))
@@ -64,8 +64,8 @@ def hook(root, a):
         failures.append("light: bg=%r" % root.cget("bg"))
     if a.progress_label.cget("fg") != app.THEME_LIGHT["muted"]:
         failures.append("light: progress fg=%r" % a.progress_label.cget("fg"))
-    if a.status_label.cget("fg") != app.THEME_LIGHT["status"]:
-        failures.append("light: status fg=%r" % a.status_label.cget("fg"))
+    if a.status_text.cget("fg") != app.THEME_LIGHT["status"]:
+        failures.append("light: status fg=%r" % a.status_text.cget("fg"))
     p2 = snap(a, root)
     if p2 != p0:
         failures.append("light: геометрия изменилась: %s" % diff(p0, p2))

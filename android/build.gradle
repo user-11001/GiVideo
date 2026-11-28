@@ -1,0 +1,16 @@
+// GiVideo Mobile — корневой build-файл.
+// Chaquopy 16.1.0 берётся из Maven Central (maven.chaquopy.com недоступен
+// с этой машины, а все нужные артефакты зеркалированы на Central).
+buildscript {
+    repositories {
+        mavenCentral()
+        google()
+    }
+    dependencies {
+        classpath "com.chaquo.python:com.chaquo.python.gradle.plugin:16.1.0"
+    }
+}
+
+plugins {
+    id "com.android.application" version "8.5.2" apply false
+}

@@ -20,3 +20,9 @@ asset_rename.json
 
 # Модель распознавания речи «Точная» (483 МБ); копируется в дистрибутив при сборке
 models/
+
+# Android-версия: результаты сборки и APK (публикуется как файл релиза)
+android/app/build/
+android/.gradle/
+android/local.properties
+android/*.apk

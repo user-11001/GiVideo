@@ -18,13 +18,14 @@ import textwrap
 import threading
 import time
 import urllib.parse
+import urllib.request
 
 try:
     import yt_dlp
 except ImportError:
     yt_dlp = None
 
-APP_VERSION = "4.7"
+APP_VERSION = "5.0 beta"
 APP_TITLE = f"GiVideo {APP_VERSION} - загрузка из Youtube, VK, Rutube, OK, TikTok, Дзен, insta"
 
 # Палитра тёмной темы (светлая — системные цвета по умолчанию)
@@ -1058,13 +1059,14 @@ def _html_escape(s):
              .replace(">", "&gt;").replace('"', "&quot;"))
 
 
-def _write_transcript_html(path, buckets, media_name, title, url=""):
+def _write_transcript_html(path, buckets, media_name, title, url="", up=False):
     """Записывает расшифровку в HTML: встроенный плеер с видеофайлом
-    (лежит в той же папке), кликабельные таймкоды — нажатие перематывает
-    воспроизведение на это место — и ссылка на страницу видео.
-    UTF-8. Возвращает путь."""
+    (лежит в той же папке, или на папку выше при up=True — для файлов
+    во вложенной папке «перевод»), кликабельные таймкоды — нажатие
+    перематывает воспроизведение на это место — и ссылка на страницу
+    видео. UTF-8. Возвращает путь."""
     import urllib.parse
-    src = urllib.parse.quote(media_name)
+    src = urllib.parse.quote(("../" if up else "") + media_name)
     tag = "audio" if media_name.lower().endswith(
         (".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus")) else "video"
     parts = [
@@ -1148,6 +1150,98 @@ def _fit_name(base, out_dir, reserve=_PATH_RESERVE, floor=40):
         return base
     trimmed = base[:max(floor, budget)].rstrip(" .")
     return trimmed or base[:floor]
+
+
+# --- перевод распознанной речи (v5.0 beta) -----------------------------------
+# Перевод выполняется ОНЛАЙН через публичный эндпоинт Google Переводчика
+# (client=gtx): текст расшифровки отправляется в сервис перевода.
+# У собственного распознавания (faster-whisper) встроенный перевод есть
+# только на английский, а пользователю нужен выбор целевого языка.
+
+# выпадающий список «На язык:» → код целевого языка перевода
+_TR_LANGS = {
+    "Русский": "ru", "Английский": "en", "Китайский": "zh", "Японский": "ja",
+    "Немецкий": "de", "Французский": "fr", "Испанский": "es",
+    "Корейский": "ko",
+}
+_TR_CHUNK = 4000        # символы в одном запросе (лимит сервиса ~5000)
+_TR_RETRIES = 3         # повторы одного куска при сбое сети
+_TR_TIMEOUT = 30        # секунд на запрос
+
+
+def _tr_chunks(text, limit=_TR_CHUNK):
+    """Длинный текст → куски не длиннее limit: режется по строкам
+    (границы предложений в расшифровке), склейка кусков сохраняет
+    пробелы между строками."""
+    lines = text.split("\n")
+    chunks, cur = [], ""
+    for ln in lines:
+        cand = (cur + "\n" + ln) if cur else ln
+        if len(cand) <= limit:
+            cur = cand
+        else:
+            if cur:
+                chunks.append(cur)
+            while len(ln) > limit:
+                # строка сама длиннее лимита (такое почти не встречается)
+                chunks.append(ln[:limit])
+                ln = ln[limit:]
+            cur = ln
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _tr_parse_response(raw):
+    """Разбирает ответ сервиса: JSON [[["перевод","оригинал",...],...],...]
+    → переведённый текст (склейка сегментов без потери пробелов)."""
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, list) or not data or not isinstance(data[0], list):
+        raise ValueError("неожиданный формат ответа перевода")
+    parts = []
+    for seg in data[0]:
+        if seg and isinstance(seg, list) and seg[0]:
+            parts.append(seg[0])
+    return "".join(parts)
+
+
+def _tr_google(text, target, src="auto", cancel=None, log=None):
+    """Переводит text на язык target («ru», «en», …) через публичный
+    эндпоинт Google Переводчика. Длинный текст режется на куски;
+    между кусками проверяется cancel (функция без аргументов, вернёт
+    True — перевод отменён). Возвращает переведённый текст.
+    Может поднять Exception — перевод не удался."""
+    chunks = _tr_chunks(text)
+    out = []
+    for i, chunk in enumerate(chunks, 1):
+        if cancel and cancel():
+            raise yt_dlp.utils.DownloadCancelled("Отменено пользователем")
+        data = urllib.parse.urlencode(
+            {"q": chunk}).encode("utf-8")
+        url = ("https://translate.googleapis.com/translate_a/single"
+               "?client=gtx&sl=%s&tl=%s&dt=t" % (src, target))
+        last_err = None
+        for attempt in range(1, _TR_RETRIES + 1):
+            try:
+                req = urllib.request.Request(
+                    url, data=data,
+                    headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=_TR_TIMEOUT) as r:
+                    out.append(_tr_parse_response(r.read()))
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                if log:
+                    log("кусок %d/%d, попытка %d не удалась: %s"
+                        % (i, len(chunks), attempt, str(e)[:120]))
+                time.sleep(2 * attempt)
+        if last_err is not None:
+            raise Exception("сервис перевода недоступен (%s)"
+                            % str(last_err)[:120])
+        if log and len(chunks) > 1:
+            log("переведено кусков: %d из %d" % (i, len(chunks)))
+    return "".join(out)
 
 
 def _check_indicator_images(dark, size=13):
@@ -1422,6 +1516,8 @@ def run_gui(test_hook=None):
             self.stt_var = tk.BooleanVar(value=False)
             self.stt_model_var = tk.StringVar(value="Точная (в комплекте)")
             self.stt_lang_var = tk.StringVar(value="Авто")
+            self.tr_var = tk.BooleanVar(value=False)
+            self.tr_lang_var = tk.StringVar(value="Русский")
             self._pass_visible = False
             self._dark_on = False
             self.proxy_enabled_var = tk.BooleanVar(value=False)
@@ -1432,7 +1528,7 @@ def run_gui(test_hook=None):
             self.style = ttk.Style(self.root)
 
             root.title(APP_TITLE)
-            root.minsize(620, 620)
+            root.minsize(620, 650)
             icon = os.path.join(_bundled_dir(), "assets", "icon.ico")
             if os.path.isfile(icon):
                 try:
@@ -1547,6 +1643,22 @@ def run_gui(test_hook=None):
                 srow, textvariable=self.stt_lang_var, state="disabled", width=12,
                 values=["Авто", "Русский", "Английский", "Китайский", "Японский"])
             self.stt_lang_cb.pack(side="left")
+
+            # --- перевод речи (необязательно, только при расшифровке) —
+            # три файла в подпапке «перевод»; перевод выполняется онлайн
+            # (текст речи отправляется в сервис перевода)
+            trow = ttk.Frame(frm)
+            trow.grid(row=12, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
+            self.tr_check = ttk.Checkbutton(trow, text="Перевод речи",
+                                            variable=self.tr_var,
+                                            command=self._tr_toggled)
+            self.tr_check.pack(side="left")
+            ttk.Label(trow, text="На язык:").pack(side="left", padx=(14, 4))
+            self.tr_lang_cb = ttk.Combobox(
+                trow, textvariable=self.tr_lang_var, state="disabled", width=12,
+                values=list(_TR_LANGS.keys()))
+            self.tr_lang_cb.pack(side="left")
+
             browser_labels = {"edge": "Edge", "chrome": "Chrome", "firefox": "Firefox",
                               "yandex": "Яндекс Браузер", "brave": "Brave",
                               "vivaldi": "Vivaldi", "opera": "Opera"}
@@ -1555,7 +1667,7 @@ def run_gui(test_hook=None):
 
             # --- свой прокси (необязательно, SOCKS5) — всё в одной строке
             prow = ttk.Frame(frm)
-            prow.grid(row=12, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
+            prow.grid(row=13, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
             ttk.Label(prow, text="Прокси:").pack(side="left")
             self.proxy_enabled_var = tk.BooleanVar(value=False)
             self.proxy_check = ttk.Checkbutton(prow, text="Использовать",
@@ -1590,9 +1702,9 @@ def run_gui(test_hook=None):
             self._update_eye_button()  # значок: приглушённый закрытый глаз
 
             # --- папка
-            ttk.Label(frm, text="Папка для сохранения:").grid(row=13, column=0, sticky="w", **pad)
+            ttk.Label(frm, text="Папка для сохранения:").grid(row=14, column=0, sticky="w", **pad)
             row5 = ttk.Frame(frm)
-            row5.grid(row=14, column=0, columnspan=3, sticky="ew", padx=12)
+            row5.grid(row=15, column=0, columnspan=3, sticky="ew", padx=12)
             row5.columnconfigure(0, weight=1)
             self.folder_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
             self.folder_entry = ttk.Entry(row5, textvariable=self.folder_var)
@@ -1601,19 +1713,30 @@ def run_gui(test_hook=None):
 
             # --- прогресс
             self.progress = ttk.Progressbar(frm, mode="determinate", maximum=1000)
-            self.progress.grid(row=15, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
+            self.progress.grid(row=16, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 2))
             self.progress_label = tk.Label(frm, text="", anchor="w", fg="#555555")
-            self.progress_label.grid(row=16, column=0, columnspan=3, sticky="ew", padx=12)
+            self.progress_label.grid(row=17, column=0, columnspan=3, sticky="ew", padx=12)
 
-            # --- статус
+            # --- статус: поле фиксированной высоты с прокруткой — длинные
+            # сообщения (пути файлов, ошибки) не растягивают окно
             self.status_var = tk.StringVar(value="Вставьте ссылку и нажмите «Найти видео».")
-            self.status_label = tk.Label(frm, textvariable=self.status_var, anchor="w",
-                                         justify="left", wraplength=580, fg="#333333")
-            self.status_label.grid(row=17, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 10))
+            sframe = ttk.Frame(frm)
+            sframe.grid(row=18, column=0, columnspan=3, sticky="ew", padx=12,
+                        pady=(4, 10))
+            self.status_text = tk.Text(
+                sframe, height=5, wrap="word", state="disabled", relief="flat",
+                borderwidth=0, highlightthickness=0, padx=2, pady=2,
+                font=("Segoe UI", 9))
+            self.status_text.configure(yscrollcommand=self._status_scrolled)
+            self.status_sb = ttk.Scrollbar(sframe, orient="vertical",
+                                           command=self.status_text.yview)
+            self.status_sb.pack(side="right", fill="y")
+            self.status_text.pack(side="left", fill="both", expand=True)
+            self._refresh_status_text()
 
             # --- кнопки
             row10 = ttk.Frame(frm)
-            row10.grid(row=18, column=0, columnspan=3, pady=(4, 0))
+            row10.grid(row=19, column=0, columnspan=3, pady=(4, 0))
             self.btn_download = ttk.Button(row10, text="Скачать", command=self.start_download, state="disabled")
             self.btn_download.grid(row=0, column=0, ipadx=20, padx=6)
             self.btn_cancel = ttk.Button(row10, text="Отмена", command=self.cancel, state="disabled")
@@ -1626,7 +1749,7 @@ def run_gui(test_hook=None):
 
             # --- тема
             theme_row = ttk.Frame(frm)
-            theme_row.grid(row=19, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
+            theme_row.grid(row=20, column=0, columnspan=3, sticky="e", padx=12, pady=(6, 0))
             ttk.Label(theme_row, text="Тёмная тема:").grid(row=0, column=0)
             self.dark_var = tk.BooleanVar(value=False)
             ttk.Checkbutton(theme_row, variable=self.dark_var,
@@ -1675,6 +1798,24 @@ def run_gui(test_hook=None):
 
         def set_status(self, text):
             self.status_var.set(text)
+            self._refresh_status_text()
+
+        def _refresh_status_text(self):
+            """Копирует сообщение в поле статуса (только чтение) — окно не
+            растягивается, длинные сообщения прокручиваются."""
+            self.status_text.config(state="normal")
+            self.status_text.delete("1.0", "end")
+            self.status_text.insert("1.0", self.status_var.get())
+            self.status_text.config(state="disabled")
+            self.status_text.see("1.0")
+
+        def _status_scrolled(self, first, last):
+            """Полоса прокрутки статуса показывается, только если текст
+            не помещается в поле целиком."""
+            if float(first) > 0 or float(last) < 1:
+                self.status_sb.pack(side="right", fill="y")
+            else:
+                self.status_sb.pack_forget()
 
         def _set_dark_titlebar(self, dark):
             """Окрашивает заголовок окна через DWM (Windows 10 1809+)."""
@@ -1748,7 +1889,8 @@ def run_gui(test_hook=None):
             self.root.option_add("*TCombobox*Listbox.selectBackground", c["accent"])
             self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
             self.progress_label.config(bg=c["bg"], fg=c["muted"])
-            self.status_label.config(bg=c["bg"], fg=c["status"])
+            self.status_text.config(bg=c["bg"], fg=c["status"],
+                                    insertbackground=c["status"])
 
         def set_progress(self, got, total, speed, eta):
             self._last_progress = (got, total, speed, eta)
@@ -1847,10 +1989,29 @@ def run_gui(test_hook=None):
 
         def _stt_toggled(self):
             """Чекбокс «Расшифровка речи»: выбор модели и языка активен
-            только при включённой галочке."""
+            только при включённой галочке; «Перевод речи» существует
+            только вместе с расшифровкой."""
             st = "readonly" if self.stt_var.get() else "disabled"
             self.stt_model_cb.config(state=st)
             self.stt_lang_cb.config(state=st)
+            if not self.stt_var.get():
+                # без расшифровки переводить нечего
+                self.tr_var.set(False)
+            self._tr_toggled()
+
+        def _tr_toggled(self):
+            """Чекбокс «Перевод речи» доступен только при включённой
+            расшифровке; выбор целевого языка — только при переводе."""
+            tr_ok = self.stt_var.get() and self.tr_var.get()
+            self.tr_check.config(
+                state="normal" if self.stt_var.get() else "disabled")
+            self.tr_lang_cb.config(
+                state="readonly" if tr_ok else "disabled")
+
+        def _tr_lang_key(self):
+            """Код целевого языка перевода из выпадающего списка.
+            По умолчанию «Русский»."""
+            return _TR_LANGS.get(self.tr_lang_var.get(), "ru")
 
         def _stt_model_key(self):
             """Ключ модели из выпадающего списка (small/base/fast).
@@ -1867,12 +2028,15 @@ def run_gui(test_hook=None):
                     "Китайский": "zh", "Японский": "ja"}.get(
                 self.stt_lang_var.get(), "auto")
 
-        def _stt_for_media(self, path, model_key, url="", lang_key="auto"):
+        def _stt_for_media(self, path, model_key, url="", lang_key="auto",
+                           tr_on=False, tr_lang="ru"):
             """Расшифровка в рабочем потоке программы: модель скачивается
             с процентами (со защитой от остановки сети), ход распознавания
             виден в статусе, «Отмена» останавливает в любой момент.
-            Язык речи: auto (определяется сама), ru или en.
-            Возвращает (путь TXT, путь HTML, путь RTF) или None."""
+            Язык речи: auto (определяется сама), ru/en/zh/ja.
+            При tr_on — перевод расшифровки онлайн на tr_lang в подпапку
+            «перевод» (три файла). Возвращает (путь TXT, путь HTML, путь
+            RTF, (перевод txt, rtf, html) или None) или None."""
             model_size = _STT_MODEL_SIZES.get(model_key, "small")
             lang_code = _STT_LANG_CODES.get(lang_key)
             out_d = os.path.dirname(path) or "."
@@ -2034,7 +2198,84 @@ def run_gui(test_hook=None):
                 _stt_log("ошибка записи файлов: " + str(e)[:200])
                 return fail("запись файлов")
             _stt_log("готово: " + txt)
-            return txt, html, rtf
+
+            # --- перевод речи (v5.0 beta): онлайн, три файла в подпапке
+            self._tr_failed_note = ""
+            tr_paths = None
+            if tr_on:
+                tr_paths = self._translate_transcript(
+                    buckets, out_d, os.path.basename(path),
+                    final_lang, tr_lang, url, show)
+            return txt, html, rtf, tr_paths
+
+        def _translate_transcript(self, buckets, out_d, media_name,
+                                  src_lang, tgt_code, url, show):
+            """Переводит расшифровку онлайн и записывает три файла
+            («перевод на …») в подпапку «перевод» рядом с расшифровкой.
+            Отрезки по 10 секунд переводятся каждый отдельно — тогда в
+            HTML-переводе текст на языке перевода, а таймкоды те же.
+            Возвращает (txt, rtf, html) или None; причина — в
+            self._tr_failed_note."""
+            tgt_name = next((lbl for lbl, code in _TR_LANGS.items()
+                             if code == tgt_code), tgt_code)
+            if src_lang and src_lang == tgt_code:
+                self._tr_failed_note = ("Перевод не нужен: речь уже на "
+                                        "языке «%s»." % tgt_name)
+                show(self._tr_failed_note, True)
+                return None
+            tr_d = os.path.join(out_d, "перевод")
+            try:
+                os.makedirs(tr_d, exist_ok=True)
+            except Exception as e:
+                self._tr_failed_note = ("не удалось создать папку "
+                                        "«перевод»: %s" % str(e)[:120])
+                show("Перевод не удался — расшифровка сохранена.", True)
+                return None
+            src = src_lang if src_lang in _TR_LANGS.values() else "auto"
+            show("Перевод речи: перевод на %s (онлайн)…" % tgt_name, True)
+            tr_buckets = []
+            n = len(buckets)
+            try:
+                for i, (sec, btext) in enumerate(buckets, 1):
+                    tr_buckets.append(
+                        (sec, _tr_google(btext, tgt_code, src=src,
+                                         cancel=lambda: self.cancel_flag,
+                                         log=lambda m: show("Перевод речи: %s"
+                                                            % m))))
+                    show("Перевод речи: %d из %d…" % (i, n))
+            except yt_dlp.utils.DownloadCancelled:
+                self._tr_failed_note = "Перевод отменён."
+                show("Перевод отменён — расшифровка сохранена.", True)
+                return None
+            except Exception as e:
+                self._tr_failed_note = ("Перевод не удался: %s" % str(e)[:160])
+                show("Перевод не удался — расшифровка сохранена.", True)
+                return None
+            sep = "" if src_lang in _STT_NO_SPACE_LANGS else " "
+            tr_text = sep.join(t for _s, t in tr_buckets)
+            tr_base = (_fit_name(_safe_filename(self._video_title), tr_d,
+                                 reserve=30)
+                       + " (перевод на %s)" % tgt_name)
+            tr_txt = os.path.join(tr_d, _unique_base(tr_d, tr_base,
+                                                     "txt") + ".txt")
+            tr_rtf = os.path.join(tr_d, _unique_base(tr_d, tr_base,
+                                                     "rtf") + ".rtf")
+            tr_html = os.path.join(tr_d, _unique_base(tr_d, tr_base,
+                                                      "html") + ".html")
+            try:
+                _write_transcript_txt(tr_txt, url, tr_text)
+                _write_transcript_rtf(tr_rtf, url, tr_text)
+                _write_transcript_html(
+                    tr_html, tr_buckets, media_name,
+                    "%s — перевод (%s)" % (self._video_title, tgt_name),
+                    url, up=True)
+            except Exception as e:
+                self._tr_failed_note = ("не удалось записать перевод: "
+                                        "%s" % str(e)[:120])
+                show("Перевод не удался — расшифровка сохранена.", True)
+                return None
+            _stt_log("перевод готов: " + tr_txt)
+            return tr_txt, tr_rtf, tr_html
 
         def _playlist_toggled(self):
             """Галочка «Скачать весь плейлист»: при включении гасим поля
@@ -2360,7 +2601,9 @@ def run_gui(test_hook=None):
                                        self._selected_browser(), mp3, bitrate, codec,
                                        active_proxy, bool(self.stt_var.get()),
                                        self._stt_model_key(),
-                                       self._stt_lang_key()),
+                                       self._stt_lang_key(),
+                                       bool(self.tr_var.get()),
+                                       self._tr_lang_key()),
                                  daemon=True).start()
                 return
             opt = next((o for o in self.options if o["label"] == label), self.options[0])
@@ -2402,6 +2645,8 @@ def run_gui(test_hook=None):
             stt_on = bool(self.stt_var.get())
             stt_model = self._stt_model_key()
             stt_lang = self._stt_lang_key()
+            tr_on = bool(stt_on and self.tr_var.get())
+            tr_lang = self._tr_lang_key()
             if stt_on:
                 # расшифровка: каждое видео — в своей подпапке, рядом TXT.
                 # докачка после сбоя — в той же подпапке; новая загрузка —
@@ -2442,7 +2687,7 @@ def run_gui(test_hook=None):
             threading.Thread(target=self._worker_download,
                              args=(url, opt, out_dir, self._selected_browser(),
                                    mp3, bitrate, embed_cover, out_base, frag,
-                                   active_proxy, stt_on, stt_model, stt_lang),
+                                   active_proxy, stt_on, stt_model, stt_lang, tr_on, tr_lang),
                              daemon=True).start()
 
         def _hook(self, d):
@@ -2467,7 +2712,8 @@ def run_gui(test_hook=None):
 
         def _worker_download(self, url, opt, out_dir, cookies, mp3=False, bitrate="",
                              embed_cover=False, out_base="", frag=None, proxy=None,
-                             stt=False, stt_model="base", stt_lang="auto"):
+                             stt=False, stt_model="base", stt_lang="auto",
+                             tr_on=False, tr_lang="ru"):
             pass  # заглушка для структуры; ниже — реальная версия
             def pp_hook(d):
                 # «Отмена» прерывает и постобработку (склейку): если ffmpeg
@@ -2481,8 +2727,10 @@ def run_gui(test_hook=None):
                 self.ui(lambda: self.set_status(text))
 
             # фрагмент: полный ролик качаем во временную папку, вырезаем
-            # и удаляем её — у пользователя останется только фрагмент
+            # и удаляем её; фрагмент же сохраняется в настоящую папку
+            # сохранения (save_dir) — вместе с расшифровкой и переводом
             temp_dir = None
+            save_dir = out_dir
             if frag:
                 temp_dir = tempfile.mkdtemp(prefix="givideo_frag_")
                 out_dir = temp_dir
@@ -2542,13 +2790,13 @@ def run_gui(test_hook=None):
                         tag = f"фрагмент с {_fmt_tc_file(start)}"
                     else:
                         tag = f"фрагмент по {_fmt_tc_file(end or 0)}"
-                    dst = os.path.join(out_dir, _unique_base(out_dir, f"{base} ({tag})",
-                                                            ext) + ext)
+                    dst = os.path.join(save_dir, _unique_base(save_dir, f"{base} ({tag})",
+                                                             ext) + ext)
                     if _cut_fragment(find_ffmpeg(), path, dst, start or 0.0, end, exact):
                         path = dst
                     else:
                         # фолбэк: сохраняем полный ролик, чтобы работа не пропала
-                        full = os.path.join(out_dir, _unique_base(out_dir, base,
+                        full = os.path.join(save_dir, _unique_base(save_dir, base,
                                                                   ext) + ext)
                         try:
                             shutil.move(path, full)
@@ -2559,11 +2807,12 @@ def run_gui(test_hook=None):
                             "Не удалось вырезать фрагмент (ffmpeg). "
                             "Сохранён полный ролик:\n" + path))
                         return
-                txt = html = rtf = None
+                txt = html = rtf = tr = None
                 if stt and path and os.path.isfile(path):
-                    txt, html, rtf = self._stt_for_media(path, stt_model, url,
-                                                         stt_lang)
-                self.ui(lambda: self._download_done(path, txt, html, rtf, stt))
+                    txt, html, rtf, tr = self._stt_for_media(
+                        path, stt_model, url, stt_lang, tr_on, tr_lang)
+                self.ui(lambda: self._download_done(path, txt, html, rtf, tr,
+                                                    stt))
             except yt_dlp.utils.DownloadCancelled:
                 self.ui(self._download_cancelled)
             except yt_dlp.utils.YoutubeDLError as e:
@@ -2577,7 +2826,7 @@ def run_gui(test_hook=None):
 
         def _worker_playlist(self, playlist, opt, pl_dir, cookies, mp3=False, bitrate="",
                              codec=None, proxy=None, stt=False, stt_model="base",
-                             stt_lang="auto"):
+                             stt_lang="auto", tr_on=False, tr_lang="ru"):
             """Скачивает все видео плейлиста: по одному через run_ydl,
             с докачкой, пропуском готовых и отчётом по ошибкам.
             Папка pl_dir подготовлена в start_download."""
@@ -2692,7 +2941,7 @@ def run_gui(test_hook=None):
                         item_dir = _rename_dir(item_dir, prefix + real_title)
                         if cur_path and os.path.isfile(cur_path):
                             self._stt_for_media(cur_path, stt_model, url_e,
-                                                stt_lang)
+                                                stt_lang, tr_on, tr_lang)
                             txt_n += 1
                     ok += 1
                 except yt_dlp.utils.DownloadCancelled:
@@ -2706,7 +2955,8 @@ def run_gui(test_hook=None):
                     errors.append(f"{idx}. {title_e}: {type(e).__name__}")
             self.ui(lambda o=ok, e=err, s=skip: done(o, e, s))
 
-        def _download_done(self, path, txt=None, html=None, rtf=None, stt=False):
+        def _download_done(self, path, txt=None, html=None, rtf=None, tr=None,
+                           stt=False):
             self._can_continue = False
             self.set_busy(False)
             # оставляем финальную строку прогресса «100/100 % · размер / размер»
@@ -2716,19 +2966,26 @@ def run_gui(test_hook=None):
                 self.progress_label.config(text="")
             self.btn_open.config(state="normal")
             if path:
-                msg = f"Готово! Файл сохранён:\n{path}"
+                # компактно: папка + короткие имена (полные пути длинные
+                # и растягивали окно; все файлы лежат в одной папке)
+                msg = f"Готово! Файлы в папке:\n{os.path.dirname(path)}"
+                msg += f"\nфайл: {os.path.basename(path)}"
                 if txt:
-                    msg += f"\nРасшифровка (TXT):\n{txt}"
-                if rtf:
-                    msg += f"\nРасшифровка (RTF — откройте в Microsoft Word):\n{rtf}"
-                if html:
-                    msg += f"\nРасшифровка (HTML — откройте в браузере, таймкоды перематывают видео):\n{html}"
+                    msg += (f"\nрасшифровка (TXT, RTF, HTML): "
+                            f"{os.path.basename(txt)} и рядом .rtf/.html")
                 elif stt:
                     # не затираем причину сбоя расшифровки — пользователь
                     # должен знать, почему файла нет
                     err = getattr(self, "_stt_error", "")
                     msg += ("\nРасшифровка не удалась: " + err) if err else \
                            "\nРасшифровка не удалась."
+                if tr:
+                    tr_txt, _tr_rtf, _tr_html = tr
+                    msg += (f"\nперевод (TXT, RTF, HTML) — в подпапке «перевод»: "
+                            f"{os.path.basename(tr_txt)} и рядом .rtf/.html")
+                elif txt and getattr(self, "_tr_failed_note", ""):
+                    # перевод был включён, но не выполнен — объясняем почему
+                    msg += "\n" + self._tr_failed_note
                 self.set_status(msg)
             else:
                 self.set_status("Готово!")
